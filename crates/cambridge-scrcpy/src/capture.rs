@@ -295,6 +295,10 @@ impl CaptureSession for ScrcpyCaptureSession {
         Ok(frame)
     }
 
+    fn recycle_frame(&self, frame: Nv12Frame) {
+        ScrcpyCaptureSession::recycle_frame(self, frame);
+    }
+
     fn stop(&mut self) {
         self.control.cancel();
         if let Some(worker) = self.worker.take()

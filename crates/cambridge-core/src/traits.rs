@@ -20,5 +20,6 @@ pub trait VideoDecoder: Send {
 /// Headless video capture source yielding decoded NV12 frames.
 pub trait CaptureSession: Send {
     fn next_frame(&mut self, timeout: std::time::Duration) -> Result<Option<Nv12Frame>>;
+    fn recycle_frame(&self, _frame: Nv12Frame) {}
     fn stop(&mut self);
 }
