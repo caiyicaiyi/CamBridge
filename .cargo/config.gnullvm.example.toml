@@ -1,0 +1,14 @@
+# Example Cargo configuration for Windows machines WITHOUT Visual Studio / MSVC.
+# Standard Windows developers with MSVC Build Tools do NOT need this file.
+#
+# To use self-contained LLVM linking via rustup:
+#   rustup target add x86_64-pc-windows-gnullvm
+#   rustup component add rust-mingw --target x86_64-pc-windows-gnullvm
+# Then copy this file to `.cargo/config.toml` and replace <SYSROOT> with the output of `rustc --print sysroot`.
+
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "<SYSROOT>/lib/rustlib/x86_64-pc-windows-gnu/bin/gcc-ld/ld.lld.exe"
+rustflags = ["-C", "linker-flavor=ld", "-C", "link-self-contained=yes"]
