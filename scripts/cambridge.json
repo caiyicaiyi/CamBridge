@@ -16,7 +16,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.1.0/cambridge-0.1.0-win64.zip",
-            "hash": "92ad66d8ba6afeca2eb22b886944b706e224c6e1424419df967c0ed68cd9dcd2"
+            "hash": "6a6b087fff0cc11e7899c9ec4fb3caad9a5cdc573cb50e8c7e609ab45566435a"
         }
     },
     "bin": "cambridge.exe",

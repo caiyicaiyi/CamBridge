@@ -32,9 +32,11 @@
 | Phase 3B (`task_482d4b949eaa`) | `ctx_a5c80359dcbf` / `feature-gui` | Codex `gpt-6.3-astra` (`medium`) | Merged & Hardware Verified |
 | Phase 4 Review (`task_4fba47812c2f`) | `ctx_c609fa788b04` / `review-core` | Codex `gpt-6.3-astra` (`high`) | Completed (0 CRITICAL) |
 | Phase 4B Hardening (`task_fa41de0fd3dd`) | `ctx_8c871d257acd` / `fix-review-findings` | Codex `gpt-6.3-astra` (`high`) | Merged & Release Verified |
+| Opt-A Decoder/Pool (`task_8616efd11e3a`) | `ctx_974775278660` / `opt-decoder-vcam-2` | Antigravity `gemini-helium` (`high`) | Merged & Verified (`f362bc6`) |
+| Opt-B Tray Daemon/GUI (`task_43de4f21a8a3`) | `ctx_fb80203043b8` / `opt-daemon-ui` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Benchmarked (`0497261`) |
 
 ## Release Artifacts
-- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (6.11 MB)
-- Package: `dist/cambridge-0.1.0-win64.zip` (`SHA256: 92ad66d8ba6afeca2eb22b886944b706e224c6e1424419df967c0ed68cd9dcd2`)
+- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (6.27 MB)
+- Package: `dist/cambridge-0.1.0-win64.zip` (`SHA256: 6a6b087fff0cc11e7899c9ec4fb3caad9a5cdc573cb50e8c7e609ab45566435a`)
 - Build script: `scripts/build-release.ps1`
 - Scoop manifest: `scripts/cambridge.json`

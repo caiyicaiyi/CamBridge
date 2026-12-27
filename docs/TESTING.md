@@ -9,9 +9,10 @@
 | `cargo fmt --check` | Pass (exit 0) |
 | `cargo check --all-targets --locked` | Pass (exit 0) |
 | `cargo clippy --all-targets --locked -- -D warnings` | Pass (0 warnings) |
-| `cargo test --locked` | **58 passed**, 0 failed, 2 ignored (`cambridge-core`: 8, `cambridge-vcam`: 8, `cambridge-scrcpy`: 13 unit + 6 protocol, `cambridge-app`: 18 lib + 5 GUI/tray) |
+| `cargo test --locked` | **68 passed**, 0 failed, 2 ignored (`cambridge-core`: 10, `cambridge-vcam`: 9, `cambridge-scrcpy`: 15 unit + 6 protocol, `cambridge-app`: 23 lib + 5 bin) |
 | `cargo test --locked -p cambridge-scrcpy --lib -- --ignored` | **2 passed**, 0 failed (synthetic H.264 1080p→720p restart & non-AUD short-timestamp regression) |
-| `.\scripts\build-release.ps1` | Pass — `cambridge.exe` (6.11 MB) + `dist/cambridge-0.1.0-win64.zip` |
+| `.\scripts\build-release.ps1` | Pass — `cambridge.exe` (6.27 MB) + `dist/cambridge-0.1.0-win64.zip` |
+| Low-RAM Tray Daemon & On-Demand GUI Benchmark | Pass — Tray daemon streaming 1080p30: **9.47 MB** private RAM (**29.58 MB** WS, down from 110.09/118.49 MB), 0 NVIDIA OpenGL DLLs, `cambridge` CPU 3.1% (1 core), `ffmpeg -threads 2` CPU 27.7% (1 core), RTX 4050 at **2.32 W (`P8`)**; closing `--ui-window` immediately reclaims ~116 MB RAM |
 
 ## 2. Verification Status Matrix
 
