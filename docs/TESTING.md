@@ -1,6 +1,6 @@
 # CamBridge Testing & Verification Report (`TESTING.md`)
 
-**Last Verified**: 2026-12-27 (Release `0.2.0`, branch `caiyi/CamBridge`)
+**Last Verified**: 2026-12-27 (Release `0.3.0`, branch `caiyi/CamBridge`)
 
 ## 1. Automated Verification Summary
 
@@ -9,10 +9,10 @@
 | `cargo fmt --check` | Pass (exit 0) |
 | `cargo check --all-targets --locked` | Pass (exit 0) |
 | `cargo clippy --all-targets --locked -- -D warnings` | Pass (0 warnings) |
-| `cargo test --locked` | **77 passed**, 0 failed, 3 ignored (`cambridge-core`: 10, `cambridge-vcam`: 9, `cambridge-scrcpy`: 21 unit + 6 protocol, `cambridge-app`: 21 lib + 10 bin) |
+| `cargo test --locked` | **87 passed**, 0 failed, 3 ignored (`cambridge-core`: 10, `cambridge-vcam`: 9, `cambridge-scrcpy`: 28 unit + 8 protocol, `cambridge-app`: 22 lib + 10 bin) |
 | `cargo test --locked -p cambridge-scrcpy --lib -- --ignored` | **3 passed**, 0 failed (FFmpeg restart, non-AUD short-timestamp, & Windows Media Foundation 1080p→1088 crop + reconfigure) |
-| `.\scripts\build-release.ps1` | Pass — `cambridge.exe` (**2.70 MB**) + `dist/cambridge-0.2.0-win64.zip` |
-| v0.2.0 Full Stack Live Benchmark (Visible Win32 GUI + Media Foundation + Redmi 1080p30) | Pass — **28.18 MB** private RAM (**51.75 MB** WS), **0** `ffmpeg.exe`, **0** OpenGL/NVIDIA DLLs, **20.7% of 1 core (0.65% total CPU)**, **30.15 fps / 0 dropped / 0.33 ms**, DirectShow **91 frames / 89 unique hashes**, P2 `--zoom 2.0 --decoder mf` verified (`29.7~30.1 fps`, 0 dropped) |
+| `.\scripts\build-release.ps1` | Pass — `cambridge.exe` (**2.79 MB**) + `dist/cambridge-0.3.0-win64.zip` (`SHA256: e28901a736e03a793426c08011031d626db74c165121837e03d0881180ebe036`) |
+| v0.3.0 Live Hardware Check (MF Video + Phone Mic WASAPI + Control Socket) | Pass — `--list-audio-devices` enumerated 2 active WASAPI endpoints; `--headless-run 5 --decoder mf --audio` streamed 110 frames @ 29.6~30.2 fps, 0 dropped, zero `ffmpeg.exe`, zero leaked tunnels/processes |
 
 ## 2. Verification Status Matrix
 

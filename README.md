@@ -1,10 +1,12 @@
-# CamBridge (v0.2.0)
+# CamBridge (v0.3.0)
 
 CamBridge 是一款极致轻量的 Windows 11 原生 Rust 虚拟摄像头桌面软件：通过 **纯 Win32 原生界面 + Windows 系统内置 Media Foundation H.264 解码器 + 原生 OBS Virtual Camera 共享内存队列**，将 Android 手机摄像头（USB 或无线 ADB）直接转换为腾讯会议、Chrome / Edge / Brave、直播与视觉采集可用的系统级虚拟摄像头。
 
-## v0.2.0 核心特性与实测指标
+## v0.3.0 核心特性与实测指标
 
-- **极致轻量（`2.70 MB` 单可执行文件）**：彻底移除 `eframe`/`egui`/OpenGL 与 FFmpeg 强依赖；实测**连打开主窗口 + 1080P@30FPS 实时解码推流**整机总私有内存仅 **`28.2 MB`**、CPU 仅占整机 **`0.65%`**，零 NVIDIA OpenGL 驱动常驻，零 `ffmpeg.exe` 子进程。
+- **极致轻量（`2.79 MB` 单可执行文件）**：纯 Rust + 原生 Win32 界面 + Windows 内置 Media Foundation H.264 解码 + WASAPI 音频；实测开着主窗口推流 1080P@30FPS 总私有内存仅 **`~28 MB`**、CPU 仅占整机 **`0.65%`**，零 OpenGL/独显驱动常驻，零 `ffmpeg.exe` 强依赖。
+- **手机麦克风转发（v0.3.0 新增）**：直接采集手机麦克风 48kHz 立体声 PCM 并通过纯 Rust Windows WASAPI 输出到任意音频设备（支持实时 `0%~200%` 增益与静音；配合免费 [VB-CABLE](https://vb-audio.com/Cable/) 即可在腾讯会议选择手机麦克风）。
+- **零重连实时镜头与画面控制（v0.3.0 新增）**：通过 `scrcpy v5.2` 控制通道零重连实时调节 **硬件变焦（+/-）** 与 **补光灯开关**，并通过 256B NV12 Y 平面 LUT 实时微调 **曝光补偿（-1.5~+1.5 EV）** 与 **对比度（0.8~1.4x）**。
 - **内置 Windows Media Foundation H.264 解码**：默认优先使用系统原生 `CMSH264DecoderMFT` 低延迟直出 NV12（保留 FFmpeg 管道作为可选回退）。
 - **纯 Win32 原生中文界面与系统托盘**：支持 ComCtl32 v6 Windows 11 视觉样式、Per-Monitor DPI v2 缩放、系统微软雅黑 ClearType 字体、纯 GDI `640×360 @ 15fps` 可选实时预览；关闭主窗口瞬间隐藏到托盘且后台推流零中断。
 - **无需打开 OBS Studio / 无 scrcpy 桌面窗口**：直接写入 OBS Studio 33.x `OBSVirtualCamVideo` 共享内存队列，不覆盖任何 OBS 配置文件。
@@ -37,12 +39,13 @@ cambridge.exe --list-devices
 cambridge.exe --list-cameras
 cambridge.exe --diagnose
 
-# 无线 ADB 快捷命令
+# 无线 ADB 与手机麦克风快捷命令
 cambridge.exe --wireless-enable
 cambridge.exe --wireless-connect 192.168.1.50:5555
+cambridge.exe --list-audio-devices
 
-# 无界面直出与镜头参数（默认使用系统原生 Media Foundation 解码）
-cambridge.exe --headless-run 30 --decoder mf --zoom 2.0 --torch
+# 无界面直出（原生 Media Foundation 解码 + 变焦 + 手机麦克风转发）
+cambridge.exe --headless-run 30 --decoder mf --zoom 2.0 --audio
 ```
 
 ## 构建与打包

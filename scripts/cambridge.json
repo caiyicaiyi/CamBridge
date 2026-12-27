@@ -1,11 +1,11 @@
 {
-    "version": "0.2.0",
-    "description": "Ultra-lightweight native Windows Rust virtual camera bridge (Win32 UI + Windows Media Foundation H.264 + OBS Virtual Camera SHM) with zero OBS Studio, scrcpy GUI, or FFmpeg dependency.",
+    "version": "0.3.0",
+    "description": "Ultra-lightweight native Windows Rust virtual camera & phone mic bridge (Win32 UI + Windows Media Foundation H.264 + WASAPI + OBS Virtual Camera SHM).",
     "homepage": "https://github.com/cambridge-local/cambridge",
     "license": "MIT",
     "notes": [
-        "CamBridge v0.2 uses Windows built-in Media Foundation for H.264 decoding and pure Win32 for its GUI/tray.",
-        "Only ADB, scrcpy-server (5.2), and the registered OBS Virtual Camera DirectShow filter are required (FFmpeg is optional fallback)."
+        "CamBridge v0.3 uses Windows built-in Media Foundation for H.264 decoding, pure Win32 for its GUI/tray, and WASAPI for phone microphone forwarding.",
+        "Only ADB, scrcpy-server (5.2), and the registered OBS Virtual Camera DirectShow filter are required (FFmpeg is optional fallback; VB-CABLE is optional for virtual mic routing)."
     ],
     "suggest": {
         "ADB": "adb",
@@ -15,8 +15,8 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.2.0/cambridge-0.2.0-win64.zip",
-            "hash": "2527b5725f833bb85683cf188d315bf42fb08463a279750d02995fc1b76ae047"
+            "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.3.0/cambridge-0.3.0-win64.zip",
+            "hash": "e28901a736e03a793426c08011031d626db74c165121837e03d0881180ebe036"
         }
     },
     "bin": "cambridge.exe",

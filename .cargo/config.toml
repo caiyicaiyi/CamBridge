@@ -1,6 +1,0 @@
-[build]
-target = "x86_64-pc-windows-gnullvm"
-
-[target.x86_64-pc-windows-gnullvm]
-linker = "D:/Scoop/persist/rustup-msvc/.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/gcc-ld/ld.lld.exe"
-rustflags = ["-C", "linker-flavor=ld", "-C", "link-self-contained=yes"]

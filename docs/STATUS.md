@@ -37,9 +37,11 @@
 | Phase 6 Native MF Decoder (`task_326c7632b913`) | `ctx_8bb16c6f2d10` / `feat-mf-decoder` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Verified (`9a6be8a`) |
 | Phase 8A Wireless/Camera2 (`task_dfbc50a6d22d`) | `ctx_d06ff8817781` / `feat-p2-scrcpy` | Antigravity `gemini-helium` (`high`) | Merged & Verified (`b37443b`) |
 | Phase 7 Pure Win32 UI (`task_e312d73df20f`) | `ctx_32950b7f23ac` / `feat-win32-ui` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Benchmarked (`4aca4f1`) |
+| Phase 9A Mic WASAPI & Control (`task_b2dcbf2c5fd1`) | `ctx_84ec7e6544f4` / `feat-mic-control` | Antigravity `gemini-helium` (`high`) | Merged & Verified (`2c60232`) |
+| Phase 9B Win32 UI v0.3 (`task_6bcdd7df0cb4`) | `ctx_70f48820e8ec` / `feat-ui-v03` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Verified (`cd6088d`) |
 
-## Release Artifacts (v0.2.0)
-- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (**2.70 MB**, single-process, zero FFmpeg / zero OpenGL)
-- Package: `dist/cambridge-0.2.0-win64.zip` (`SHA256: 2527b5725f833bb85683cf188d315bf42fb08463a279750d02995fc1b76ae047`)
-- Build script: `scripts/build-release.ps1`
-- Scoop manifest: `scripts/cambridge.json`
+## Release Artifacts (v0.3.0 — GitHub Ready)
+- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (**2.79 MB**, single-process, pure Win32 + Media Foundation + WASAPI)
+- Package: `dist/cambridge-0.3.0-win64.zip` (`SHA256: e28901a736e03a793426c08011031d626db74c165121837e03d0881180ebe036`)
+- GitHub Workflows: `.github/workflows/ci.yml`, `.github/workflows/release.yml`
+- Publishing Docs: `docs/GITHUB_PUBLISH_GUIDE.md`, `docs/RELEASE_NOTES_v0.3.0.md`, `CHANGELOG.md`, `CONTRIBUTING.md`
