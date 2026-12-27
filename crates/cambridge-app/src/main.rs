@@ -69,6 +69,11 @@ fn run(args: CliArgs) -> Result<()> {
         None
     } else {
         let Some(guard) = SingleInstanceGuard::acquire(INSTANCE_NAME)? else {
+            if args.start && args.has_capture_overrides() {
+                bail!(
+                    "CamBridge 已在运行，远程 --start 不支持覆盖设备/摄像头/分辨率参数；请在主界面修改设置，或先运行 cambridge --quit 后再带参数启动"
+                );
+            }
             if args.headless_run.is_some() {
                 bail!("CamBridge 已在运行，请先退出已有实例");
             }
@@ -221,6 +226,7 @@ fn run_console(engine: Arc<BridgeEngine>, start: bool, headless: Option<u64>) ->
             _ => {}
         }
     }
+    engine.request_stop();
     server.stop();
     engine.stop();
     if let Some(message) = fatal {

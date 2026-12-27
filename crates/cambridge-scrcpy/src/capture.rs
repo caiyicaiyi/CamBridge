@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::net::{Ipv4Addr, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,10 +11,10 @@ use cambridge_core::{
     VideoDecoder,
 };
 
-use crate::adb::{AdbClient, AdbTunnel, TunnelMode};
+use crate::adb::{AdbClient, AdbTunnel, TunnelMode, check_cancel};
 use crate::decoder::{DecoderControl, FfmpegPipeDecoder};
 use crate::protocol::{CODEC_ID_H264, DemuxEvent, H264ConfigMerger, ScrcpyVideoDemuxer};
-use crate::{ScrcpyServerProcess, ToolPaths, discover_tools};
+use crate::{ScrcpyServerProcess, ToolPaths, tools::discover_tools_cancellable};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -32,6 +32,10 @@ pub struct CaptureOptions {
 
 impl CaptureOptions {
     pub fn from_config(cfg: &AppConfig) -> Result<Self> {
+        Self::from_config_cancellable(cfg, None)
+    }
+
+    pub fn from_config_cancellable(cfg: &AppConfig, cancel: Option<&AtomicBool>) -> Result<Self> {
         cfg.validate()?;
         Ok(Self {
             serial: cfg.device_serial.clone(),
@@ -41,17 +45,22 @@ impl CaptureOptions {
             fps: cfg.fps,
             bitrate: cfg.bitrate,
             codec: cfg.codec.clone(),
-            tool_paths: discover_tools(cfg)?,
+            tool_paths: discover_tools_cancellable(cfg, cancel)?,
         })
     }
 }
 
-fn connect(tunnel: &AdbTunnel, server: &mut ScrcpyServerProcess) -> Result<TcpStream> {
+fn connect(
+    tunnel: &AdbTunnel,
+    server: &mut ScrcpyServerProcess,
+    cancel: &AtomicBool,
+) -> Result<TcpStream> {
     let deadline = Instant::now() + TIMEOUT;
     if let TunnelMode::Reverse(listener) = &tunnel.mode {
         listener.set_nonblocking(true)?;
     }
     while Instant::now() < deadline {
+        check_cancel(Some(cancel))?;
         server.check_running()?;
         match &tunnel.mode {
             TunnelMode::Reverse(listener) => match listener.accept() {
@@ -66,9 +75,10 @@ fn connect(tunnel: &AdbTunnel, server: &mut ScrcpyServerProcess) -> Result<TcpSt
                 // adb accepts TCP even before the remote socket exists. Only
                 // commit to the connection when the server's dummy byte arrives.
                 let address = (Ipv4Addr::LOCALHOST, *port).into();
-                if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(150))
+                if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100))
                 {
-                    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+                    check_cancel(Some(cancel))?;
+                    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
                     if matches!(stream.peek(&mut [0]), Ok(1)) {
                         return Ok(stream);
                     }
@@ -86,27 +96,32 @@ fn connect(tunnel: &AdbTunnel, server: &mut ScrcpyServerProcess) -> Result<TcpSt
 // On Windows, shutdown on a cloned socket can leave an in-progress recv
 // blocked until its timeout. Retry short reads here, inside read_exact, so a
 // pause in the middle of a header or payload never loses framing.
-struct VideoSocket {
+struct VideoSocket<F> {
     stream: TcpStream,
-    control: Arc<DecoderControl>,
+    stopped: F,
+    deadline: Option<Instant>,
 }
 
-impl VideoSocket {
-    fn new(stream: TcpStream, control: Arc<DecoderControl>) -> io::Result<Self> {
-        stream.set_read_timeout(Some(Duration::from_millis(150)))?;
-        Ok(Self { stream, control })
+impl<F: Fn() -> bool> VideoSocket<F> {
+    fn new(stream: TcpStream, stopped: F) -> io::Result<Self> {
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        Ok(Self {
+            stream,
+            stopped,
+            deadline: None,
+        })
     }
 }
 
-impl Read for VideoSocket {
+impl<F: Fn() -> bool> Read for VideoSocket<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let start = Instant::now();
-        while !self.control.is_stopped() {
+        let deadline = self.deadline.unwrap_or_else(|| Instant::now() + TIMEOUT);
+        while !(self.stopped)() {
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
             match self.stream.read(buf) {
-                Err(e)
-                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
-                        && start.elapsed() < TIMEOUT =>
-                {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
                     continue;
                 }
                 result => return result,
@@ -153,6 +168,10 @@ pub struct ScrcpyCaptureSession {
 
 impl ScrcpyCaptureSession {
     pub fn start(opts: CaptureOptions) -> Result<Self> {
+        Self::start_cancellable(opts, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn start_cancellable(opts: CaptureOptions, cancel: Arc<AtomicBool>) -> Result<Self> {
         if opts.codec != "h264" {
             return Err(CamBridgeError::InvalidConfig(
                 "capture currently requires h264".into(),
@@ -160,23 +179,32 @@ impl ScrcpyCaptureSession {
         }
         let tools = &opts.tool_paths;
         let adb = AdbClient::new(&tools.adb);
-        let serial = adb.select_device(opts.serial.as_deref())?.serial;
-        adb.push_server(&serial, &tools.scrcpy_server)?;
+        let serial = adb
+            .select_device_cancellable(opts.serial.as_deref(), Some(&cancel))?
+            .serial;
+        let remote = adb.push_server(&serial, &tools.scrcpy_server, Some(&cancel))?;
         let scid = RandomState::new().hash_one(&serial) as u32 & 0x7fff_ffff;
-        let tunnel = adb.setup_tunnel(&serial, scid)?;
+        let tunnel = adb.setup_tunnel_cancellable(&serial, scid, Some(&cancel))?;
+        check_cancel(Some(&cancel))?;
         let mut server =
-            ScrcpyServerProcess::spawn(&adb, &serial, &opts, scid, tunnel.is_forward())?;
-        let socket = connect(&tunnel, &mut server)?;
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        let info = ScrcpyVideoDemuxer::new(&socket)
+            ScrcpyServerProcess::spawn(&adb, &serial, &opts, scid, tunnel.is_forward(), &remote)?;
+        let socket = connect(&tunnel, &mut server, &cancel)?;
+        let mut handshake = VideoSocket::new(socket, || cancel.load(Ordering::Acquire))?;
+        handshake.deadline = Some(Instant::now() + TIMEOUT);
+        let info = ScrcpyVideoDemuxer::new(&mut handshake)
             .handshake(tunnel.is_forward())
             .map_err(|e| {
+                if cancel.load(Ordering::Acquire) {
+                    return CamBridgeError::Adb("handshake cancelled".into());
+                }
                 server
                     .check_running()
                     .err()
                     .or_else(|| server.diagnostics.error())
                     .unwrap_or(e)
             })?;
+        remote.started();
+        check_cancel(Some(&cancel))?;
         if info.codec_id != CODEC_ID_H264 {
             return Err(CamBridgeError::Protocol(format!(
                 "expected H.264, got {:#x}",
@@ -185,7 +213,8 @@ impl ScrcpyCaptureSession {
         }
         let mut decoder = FfmpegPipeDecoder::new(&tools.ffmpeg, info.width, info.height)?;
         let control = decoder.control.clone();
-        let video = VideoSocket::new(socket, control.clone())?;
+        let stopped = control.clone();
+        let video = VideoSocket::new(handshake.stream, move || stopped.is_stopped())?;
         let demux = ScrcpyVideoDemuxer::new(BufReader::new(video));
         let frames = decoder.frames.clone();
         let stats = decoder.stats.clone();
@@ -272,11 +301,32 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn cancellation_interrupts_partial_handshake() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = listener.accept().unwrap().0;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        sender.write_all(b"partial name").unwrap();
+        let worker = thread::spawn(move || {
+            let socket = VideoSocket::new(stream, || stop.load(Ordering::Acquire)).unwrap();
+            ScrcpyVideoDemuxer::new(socket).handshake(false)
+        });
+        thread::sleep(Duration::from_millis(40));
+        let now = Instant::now();
+        cancel.store(true, Ordering::Release);
+        assert!(worker.join().unwrap().is_err());
+        assert!(now.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
     fn paused_packet_resumes_and_idle_read_cancels() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let control = Arc::new(DecoderControl::default());
-        let socket = VideoSocket::new(listener.accept().unwrap().0, control.clone()).unwrap();
+        let stopped = control.clone();
+        let socket =
+            VideoSocket::new(listener.accept().unwrap().0, move || stopped.is_stopped()).unwrap();
         let mut demux = ScrcpyVideoDemuxer::new(socket);
         sender.write_all(&[0x80, 0, 0]).unwrap();
         let worker = thread::spawn(move || {

@@ -1,5 +1,5 @@
 use super::*;
-use cambridge_app::{autostart, diagnostics::run_diagnostics};
+use cambridge_app::{autostart, diagnostics::run_diagnostics_cancellable};
 use cambridge_core::{DiagnosticSeverity, LogLevel};
 use std::path::PathBuf;
 
@@ -19,7 +19,10 @@ impl App {
                 .clicked()
             {
                 let cfg = self.cfg.clone();
-                self.diagnostic_job = Some(std::thread::spawn(move || run_diagnostics(&cfg)));
+                let quitting = self.desktop.quitting.clone();
+                self.diagnostic_job = Some(std::thread::spawn(move || {
+                    run_diagnostics_cancellable(&cfg, Some(&quitting))
+                }));
             }
             ScrollArea::vertical()
                 .id_salt("checks")

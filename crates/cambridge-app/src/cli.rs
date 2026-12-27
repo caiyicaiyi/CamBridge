@@ -65,6 +65,17 @@ fn parse_rotation(input: &str) -> Result<Rotation, String> {
 }
 
 impl CliArgs {
+    pub fn has_capture_overrides(&self) -> bool {
+        self.serial.is_some()
+            || self.camera_id.is_some()
+            || self.width.is_some()
+            || self.height.is_some()
+            || self.fps.is_some()
+            || self.bitrate.is_some()
+            || self.mirror
+            || self.rotate.is_some()
+    }
+
     pub fn remote_command(&self) -> Option<IpcCommand> {
         if self.stop {
             Some(IpcCommand::Stop)
@@ -97,6 +108,33 @@ impl CliArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_each_explicit_start_override_even_at_default_values() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(
+                ["cambridge", "--start"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap()
+            .has_capture_overrides()
+        };
+        assert!(!parse(&[]));
+        assert!(!parse(&["--tray"]));
+        assert!(parse(&["--mirror"]));
+        for (flag, value) in [
+            ("--serial", "test"),
+            ("--camera-id", "0"),
+            ("--width", "1920"),
+            ("--height", "1080"),
+            ("--fps", "30"),
+            ("--bitrate", "16000000"),
+            ("--rotate", "0"),
+        ] {
+            assert!(parse(&[flag, value]), "{flag}");
+        }
+    }
 
     #[test]
     fn parses_all_modes() {

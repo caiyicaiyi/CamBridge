@@ -1,12 +1,62 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use cambridge_core::{AndroidDevice, CamBridgeError, DeviceState, Result};
 
 use crate::tools::hidden_command;
 
-pub(crate) const SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
+mod runner;
+pub(crate) use runner::{ChildPipe, check_cancel, run_cancellable, run_piped};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const SERVER_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn remote_path() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "/data/local/tmp/cambridge-scrcpy-{}-{id:x}.jar",
+        std::process::id()
+    )
+}
+
+/// Remove partial pushes and failed launches until scrcpy takes over cleanup.
+pub struct RemoteServer<'a> {
+    adb: &'a AdbClient,
+    serial: &'a str,
+    path: String,
+    started: bool,
+}
+
+impl RemoteServer<'_> {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn started(mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for RemoteServer<'_> {
+    fn drop(&mut self) {
+        if !self.started
+            && let Err(e) = run_cancellable(
+                self.adb
+                    .device(self.serial)
+                    .args(["shell", "rm", "-f", &self.path]),
+                CLEANUP_TIMEOUT,
+                None,
+            )
+        {
+            tracing::warn!("could not remove {}: {e}", self.path);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AdbClient {
@@ -37,31 +87,16 @@ impl Drop for AdbTunnel {
             TunnelMode::Reverse(_) => ("reverse", self.socket_name.clone()),
             TunnelMode::Forward(port) => ("forward", format!("tcp:{port}")),
         };
-        if let Err(e) = run(self
-            .adb
-            .device(&self.serial)
-            .args([mode, "--remove", &endpoint]))
-        {
+        if let Err(e) = run_cancellable(
+            self.adb
+                .device(&self.serial)
+                .args([mode, "--remove", &endpoint]),
+            CLEANUP_TIMEOUT,
+            None,
+        ) {
             tracing::warn!("could not remove adb {mode} {endpoint}: {e}");
         }
     }
-}
-
-pub(crate) fn run(cmd: &mut Command) -> Result<String> {
-    let output = cmd
-        .output()
-        .map_err(|e| CamBridgeError::Adb(format!("launch failed: {e}")))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() {
-        return Err(CamBridgeError::Adb(format!(
-            "{}: {} {}",
-            output.status,
-            stderr.trim(),
-            stdout.trim()
-        )));
-    }
-    Ok(stdout.into_owned())
 }
 
 impl AdbClient {
@@ -78,48 +113,94 @@ impl AdbClient {
     }
 
     pub fn list_devices(&self) -> Result<Vec<AndroidDevice>> {
-        Ok(parse_devices(&run(
-            hidden_command(&self.adb_path).args(["devices", "-l"])
+        self.list_devices_cancellable(None)
+    }
+
+    pub fn list_devices_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<AndroidDevice>> {
+        Ok(parse_devices(&run_cancellable(
+            hidden_command(&self.adb_path).args(["devices", "-l"]),
+            COMMAND_TIMEOUT,
+            cancel,
         )?))
     }
 
     pub fn select_device(&self, preferred_serial: Option<&str>) -> Result<AndroidDevice> {
-        select(self.list_devices()?, preferred_serial)
+        self.select_device_cancellable(preferred_serial, None)
     }
 
-    pub fn push_server(&self, serial: &str, local_server: &Path) -> Result<()> {
-        run(self
-            .device(serial)
-            .arg("push")
-            .arg(local_server)
-            .arg(SERVER_PATH))?;
-        Ok(())
+    pub fn select_device_cancellable(
+        &self,
+        preferred_serial: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<AndroidDevice> {
+        select(self.list_devices_cancellable(cancel)?, preferred_serial)
+    }
+
+    pub fn push_server<'a>(
+        &'a self,
+        serial: &'a str,
+        local_server: &Path,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RemoteServer<'a>> {
+        check_cancel(cancel)?;
+        let remote = RemoteServer {
+            adb: self,
+            serial,
+            path: remote_path(),
+            started: false,
+        };
+        run_cancellable(
+            self.device(serial)
+                .arg("push")
+                .arg(local_server)
+                .arg(remote.path()),
+            SERVER_TIMEOUT,
+            cancel,
+        )?;
+        Ok(remote)
     }
 
     pub fn setup_tunnel(&self, serial: &str, scid: u32) -> Result<AdbTunnel> {
+        self.setup_tunnel_cancellable(serial, scid, None)
+    }
+
+    pub(crate) fn setup_tunnel_cancellable(
+        &self,
+        serial: &str,
+        scid: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<AdbTunnel> {
         let socket_name = format!("localabstract:scrcpy_{scid:08x}");
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let tcp = format!("tcp:{port}");
         // Never replace an existing binding, even if another process races our bind.
-        let mode =
-            match run(self
-                .device(serial)
-                .args(["reverse", "--no-rebind", &socket_name, &tcp]))
-            {
-                Ok(_) => TunnelMode::Reverse(listener),
-                Err(reverse) => {
-                    tracing::info!("adb reverse failed, trying forward: {reverse}");
-                    drop(listener);
-                    run(self
-                        .device(serial)
-                        .args(["forward", "--no-rebind", &tcp, &socket_name]))
-                    .map_err(|forward| {
-                        CamBridgeError::Adb(format!("reverse: {reverse}, forward: {forward}"))
-                    })?;
-                    TunnelMode::Forward(port)
-                }
-            };
+        let mode = match run_cancellable(
+            self.device(serial)
+                .args(["reverse", "--no-rebind", &socket_name, &tcp]),
+            COMMAND_TIMEOUT,
+            cancel,
+        ) {
+            Ok(_) => TunnelMode::Reverse(listener),
+            Err(reverse) => {
+                check_cancel(cancel)?;
+                tracing::info!("adb reverse failed, trying forward: {reverse}");
+                drop(listener);
+                run_cancellable(
+                    self.device(serial)
+                        .args(["forward", "--no-rebind", &tcp, &socket_name]),
+                    COMMAND_TIMEOUT,
+                    cancel,
+                )
+                .map_err(|forward| {
+                    CamBridgeError::Adb(format!("reverse: {reverse}, forward: {forward}"))
+                })?;
+                TunnelMode::Forward(port)
+            }
+        };
         Ok(AdbTunnel {
             adb: self.clone(),
             serial: serial.to_owned(),

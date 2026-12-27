@@ -170,7 +170,12 @@ impl Desktop {
                         let mut previous = None;
                         let mut force = true;
                         while !done.load(Acquire) {
-                            let list = watcher.list_devices().map_err(|e| e.to_string());
+                            let list = watcher
+                                .list_devices_cancellable(Some(&done))
+                                .map_err(|e| e.to_string());
+                            if done.load(Acquire) {
+                                break;
+                            }
                             if force || previous.as_ref() != Some(&list) {
                                 previous = Some(list.clone());
                                 if updates.send(list).is_err() {
@@ -248,8 +253,8 @@ impl Desktop {
                     }
                     IpcCommand::Quit => {
                         quitting.store(true, Release);
+                        engine.request_stop();
                         engine.set_preview_active(false);
-                        engine.stop();
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -272,9 +277,10 @@ impl Desktop {
 impl Drop for Desktop {
     fn drop(&mut self) {
         self.quitting.store(true, Release);
-        self.server.stop();
+        self.engine.request_stop();
         let _ = self.commands.try_send(IpcCommand::Quit);
         let _ = self.refresh.try_send(());
+        self.server.stop();
         for worker in self.workers.drain(..).rev() {
             let _ = worker.join();
         }
