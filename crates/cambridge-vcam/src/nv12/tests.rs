@@ -125,3 +125,101 @@ fn preview_converts_limited_range_and_rejects_truncation() {
             .is_err()
     );
 }
+
+#[test]
+fn downscaled_preview_preserves_aspect_color_and_reuses_buffer() {
+    let mut out = RgbaFrame {
+        width: 0,
+        height: 0,
+        sequence: 0,
+        data: vec![],
+    };
+
+    // 1920x1080 -> 640x360 aspect preservation + buffer reuse.
+    let landscape = Nv12Frame::new_zeroed(1920, 1080, 0, 1).unwrap();
+    nv12_to_rgba_downscaled(&landscape, 640, 360, &mut out).unwrap();
+    assert_eq!((out.width, out.height, out.sequence), (640, 360, 1));
+    assert_eq!(out.data.len(), 640 * 360 * 4);
+    let ptr = out.data.as_ptr();
+    let cap = out.data.capacity();
+
+    let landscape_next = Nv12Frame::new_zeroed(1920, 1080, 0, 2).unwrap();
+    nv12_to_rgba_downscaled(&landscape_next, 640, 360, &mut out).unwrap();
+    assert_eq!(out.sequence, 2);
+    assert_eq!(out.data.as_ptr(), ptr);
+    assert_eq!(out.data.capacity(), cap);
+
+    // Vertical 1080x1920 -> 202x360, still reusing the same backing allocation.
+    let portrait = Nv12Frame::new_zeroed(1080, 1920, 0, 3).unwrap();
+    nv12_to_rgba_downscaled(&portrait, 640, 360, &mut out).unwrap();
+    assert_eq!((out.width, out.height, out.sequence), (202, 360, 3));
+    assert_eq!(out.data.len(), 202 * 360 * 4);
+    assert_eq!(out.data.as_ptr(), ptr);
+    assert_eq!(out.data.capacity(), cap);
+
+    // Small frame pass-through matches nv12_to_rgba exactly.
+    let small = Nv12Frame::new(
+        4,
+        2,
+        0,
+        77,
+        vec![16, 235, 81, 81, 16, 235, 81, 81, 128, 128, 90, 240],
+    )
+    .unwrap();
+    let mut full = RgbaFrame {
+        width: 0,
+        height: 0,
+        sequence: 0,
+        data: vec![],
+    };
+    nv12_to_rgba(&small, &mut full).unwrap();
+    nv12_to_rgba_downscaled(&small, 640, 360, &mut out).unwrap();
+    assert_eq!((out.width, out.height, out.sequence), (4, 2, 77));
+    assert_eq!(out.data, full.data);
+
+    // Downscaled BT.601 color accuracy across distinct 4x4 quadrants:
+    // top-left black (16,128,128), top-right white (235,128,128),
+    // bottom-left red (81,90,240), bottom-right blue (41,240,110).
+    let mut colored = Nv12Frame::new_zeroed(8, 8, 0, 9).unwrap();
+    let (y_plane, uv_plane) = colored.planes_mut();
+    for row in 0..8 {
+        for col in 0..8 {
+            let y_val = match (row < 4, col < 4) {
+                (true, true) => 16,
+                (true, false) => 235,
+                (false, true) => 81,
+                (false, false) => 41,
+            };
+            y_plane[row * 8 + col] = y_val;
+        }
+    }
+    for row in 0..4 {
+        for col in 0..4 {
+            let (u_val, v_val) = match (row < 2, col < 2) {
+                (true, true) => (128, 128),
+                (true, false) => (128, 128),
+                (false, true) => (90, 240),
+                (false, false) => (240, 110),
+            };
+            let idx = (row * 4 + col) * 2;
+            uv_plane[idx] = u_val;
+            uv_plane[idx + 1] = v_val;
+        }
+    }
+    nv12_to_rgba_downscaled(&colored, 4, 4, &mut out).unwrap();
+    assert_eq!((out.width, out.height, out.sequence), (4, 4, 9));
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 4 + x) * 4;
+        out.data[i..i + 4].try_into().unwrap()
+    };
+    assert_eq!(px(0, 0), [0, 0, 0, 255]);
+    assert_eq!(px(3, 0), [255, 255, 255, 255]);
+    assert_eq!(px(0, 3), [255, 0, 0, 255]);
+    assert_eq!(px(3, 3), [0, 0, 255, 255]);
+    assert_eq!(out.data.as_ptr(), ptr);
+    assert_eq!(out.data.capacity(), cap);
+
+    // Truncated input is rejected.
+    colored.data.pop();
+    assert!(nv12_to_rgba_downscaled(&colored, 4, 4, &mut out).is_err());
+}

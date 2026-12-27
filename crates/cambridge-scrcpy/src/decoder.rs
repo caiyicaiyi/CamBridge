@@ -8,11 +8,59 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cambridge_core::{
-    BoundedFrameQueue, CamBridgeError::Decoder, Nv12Frame, PipelineStats, Resolution, Result,
-    VideoDecoder,
+    BoundedFrameQueue, CamBridgeError::Decoder, Nv12BufferPool, Nv12Frame, PipelineStats,
+    Resolution, Result, VideoDecoder,
 };
 
 use crate::tools::hidden_command;
+
+const NV12_POOL_CAPACITY: usize = 4;
+const MAX_STARTUP_PACKETS: usize = 16;
+const MAX_STARTUP_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+struct StartupPacket {
+    data: Vec<u8>,
+    is_keyframe: bool,
+}
+
+fn ffmpeg_args(hardware_decode: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+    ];
+    if hardware_decode {
+        args.extend(["-hwaccel", "d3d11va"]);
+    } else {
+        args.extend(["-threads", "2"]);
+    }
+    args.extend([
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "nv12",
+        // Raw Annex-B carries no scrcpy PTS. FFmpeg may infer frame
+        // durations of 1/1200000 s and drop nearly every frame when
+        // synchronizing to a nominal output rate. Keep every picture.
+        "-fps_mode",
+        "passthrough",
+        "pipe:1",
+    ]);
+    args
+}
 
 // A writer may be blocked in write_all on a full pipe when stop() is called.
 // Allow the owner of the capture session to interrupt the child independently.
@@ -43,26 +91,51 @@ impl DecoderControl {
 
 pub struct FfmpegPipeDecoder {
     path: PathBuf,
+    hardware_decode: bool,
+    active_hardware_decode: bool,
+    hw_fallback_done: bool,
+    run_start_decoded: u64,
+    startup_packets: Vec<StartupPacket>,
+    startup_bytes: usize,
+    last_stderr: Arc<Mutex<Option<String>>>,
     resolution: Option<Resolution>,
     stdin: Option<ChildStdin>,
     readers: Vec<JoinHandle<()>>,
     first_packet: bool,
     origin: Instant,
     pub(crate) control: Arc<DecoderControl>,
+    pub(crate) pool: Arc<Nv12BufferPool>,
     pub(crate) frames: Arc<BoundedFrameQueue<Nv12Frame>>,
     pub(crate) stats: Arc<PipelineStats>,
 }
 
 impl FfmpegPipeDecoder {
     pub fn new(path: impl AsRef<Path>, width: u32, height: u32) -> Result<Self> {
+        Self::new_with_hardware_decode(path, width, height, false)
+    }
+
+    pub fn new_with_hardware_decode(
+        path: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        hardware_decode: bool,
+    ) -> Result<Self> {
         let mut decoder = Self {
             path: path.as_ref().to_owned(),
+            hardware_decode,
+            active_hardware_decode: false,
+            hw_fallback_done: false,
+            run_start_decoded: 0,
+            startup_packets: Vec::new(),
+            startup_bytes: 0,
+            last_stderr: Arc::default(),
             resolution: None,
             stdin: None,
             readers: vec![],
             first_packet: true,
             origin: Instant::now(),
             control: Arc::default(),
+            pool: Nv12BufferPool::new(NV12_POOL_CAPACITY),
             frames: BoundedFrameQueue::new(2),
             stats: Arc::default(),
         };
@@ -70,39 +143,78 @@ impl FfmpegPipeDecoder {
         Ok(decoder)
     }
 
+    pub fn recycle_frame(&self, frame: Nv12Frame) {
+        self.pool.recycle(frame.data);
+    }
+
+    pub fn pool(&self) -> Arc<Nv12BufferPool> {
+        self.pool.clone()
+    }
+
+    fn has_decoded_frame_in_run(&self) -> bool {
+        self.stats.frames_decoded.load(Ordering::Relaxed) > self.run_start_decoded
+    }
+
+    fn can_fallback_to_software(&self) -> bool {
+        self.active_hardware_decode
+            && !self.hw_fallback_done
+            && !self.control.is_stopped()
+            && !self.has_decoded_frame_in_run()
+    }
+
+    fn clear_startup_packets(&mut self) {
+        if !self.startup_packets.is_empty() {
+            self.startup_packets.clear();
+            self.startup_packets.shrink_to_fit();
+            self.startup_bytes = 0;
+        }
+    }
+
+    fn record_startup_packet(&mut self, data: &[u8], is_keyframe: bool) {
+        if !self.can_fallback_to_software() {
+            return;
+        }
+        if self.startup_packets.len() >= MAX_STARTUP_PACKETS
+            || self.startup_bytes.saturating_add(data.len()) > MAX_STARTUP_BYTES
+        {
+            return;
+        }
+        self.startup_bytes += data.len();
+        self.startup_packets.push(StartupPacket {
+            data: data.to_vec(),
+            is_keyframe,
+        });
+    }
+
     fn launch(&mut self, res: Resolution) -> Result<()> {
+        let use_hw = self.hardware_decode && !self.hw_fallback_done;
+        if use_hw {
+            match self.launch_inner(res, true) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    if self.control.is_stopped() {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "d3d11va hardware decode launch failed ({e}); falling back to software decode (-threads 2)"
+                    );
+                    self.hw_fallback_done = true;
+                    self.terminate();
+                    self.launch_inner(res, false)
+                }
+            }
+        } else {
+            self.launch_inner(res, false)
+        }
+    }
+
+    fn launch_inner(&mut self, res: Resolution, use_hw: bool) -> Result<()> {
         let mut slot = self.control.child.lock().unwrap_or_else(|e| e.into_inner());
         if self.control.stopped.load(Ordering::Acquire) {
             return Err(Decoder("decoder stopped".into()));
         }
         let mut child = hidden_command(&self.path)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "nv12",
-                // Raw Annex-B carries no scrcpy PTS. FFmpeg may infer frame
-                // durations of 1/1200000 s and drop nearly every frame when
-                // synchronizing to a nominal output rate. Keep every picture.
-                "-fps_mode",
-                "passthrough",
-                "pipe:1",
-            ])
+            .args(ffmpeg_args(use_hw))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -114,20 +226,26 @@ impl FfmpegPipeDecoder {
         *slot = Some(child);
         drop(slot);
 
+        self.active_hardware_decode = use_hw;
+        self.run_start_decoded = self.stats.frames_decoded.load(Ordering::Relaxed);
+        *self.last_stderr.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
         self.stats
             .current_width
             .store(res.width.into(), Ordering::Relaxed);
         self.stats
             .current_height
             .store(res.height.into(), Ordering::Relaxed);
+        let pool = self.pool.clone();
         let frames = self.frames.clone();
         let stats = self.stats.clone();
         let origin = self.origin;
         self.readers.push(
             thread::Builder::new()
                 .name("nv12".into())
-                .spawn(move || read_frames(stdout, res, origin, &frames, &stats))?,
+                .spawn(move || read_frames(stdout, res, origin, &pool, &frames, &stats))?,
         );
+        let last_stderr = self.last_stderr.clone();
         self.readers.push(
             thread::Builder::new()
                 .name("ffmpeg-log".into())
@@ -137,11 +255,59 @@ impl FfmpegPipeDecoder {
                         .map_while(std::result::Result::ok)
                     {
                         tracing::warn!(target: "ffmpeg", "{line}");
+                        let mut slot = last_stderr.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(line);
+                        }
                     }
                 })?,
         );
         self.first_packet = true;
         self.resolution = Some(res);
+        Ok(())
+    }
+
+    fn write_packet(&mut self, data: &[u8], is_keyframe: bool) -> Result<()> {
+        let input = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Decoder("decoder stopped".into()))?;
+        // With nobuffer, stream probing consumes and discards the first access
+        // unit. Give the probe its own copy or playback stalls until the next IDR.
+        let copies = if self.first_packet && is_keyframe {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            input
+                .write_all(data)
+                .map_err(|e| Decoder(format!("writing to FFmpeg: {e}")))?;
+        }
+        self.first_packet = false;
+        Ok(())
+    }
+
+    fn fallback_to_software(&mut self, res: Resolution, reason: &str) -> Result<()> {
+        let packets = std::mem::take(&mut self.startup_packets);
+        self.startup_bytes = 0;
+        self.hw_fallback_done = true;
+        self.active_hardware_decode = false;
+        self.terminate();
+        let detail = self
+            .last_stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| reason.to_string());
+        tracing::warn!(
+            "d3d11va hardware decode failed before first frame ({detail}); falling back to software decode (-threads 2)"
+        );
+        self.frames.clear();
+        self.launch_inner(res, false)?;
+        for packet in packets {
+            self.write_packet(&packet.data, packet.is_keyframe)?;
+        }
         Ok(())
     }
 
@@ -151,6 +317,7 @@ impl FfmpegPipeDecoder {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
+        self.active_hardware_decode = false;
         self.resolution = None;
         self.stats.input_fps_milli.store(0, Ordering::Relaxed);
     }
@@ -160,14 +327,17 @@ fn read_frames(
     mut reader: impl Read,
     res: Resolution,
     origin: Instant,
+    pool: &Nv12BufferPool,
     frames: &BoundedFrameQueue<Nv12Frame>,
     stats: &PipelineStats,
 ) {
+    let byte_len = res.nv12_byte_len();
     let mut start = Instant::now();
     let mut count = 0u64;
     loop {
-        let mut data = vec![0; res.nv12_byte_len()];
+        let mut data = pool.checkout(byte_len);
         if reader.read_exact(&mut data).is_err() {
+            pool.recycle(data);
             break;
         }
         let now = Instant::now();
@@ -178,8 +348,11 @@ fn read_frames(
             sequence: stats.frames_decoded.fetch_add(1, Ordering::Relaxed),
             data,
         };
-        if frames.push_drop_oldest(frame) {
-            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(evicted) = frames.push_drop_oldest_returning(frame) {
+            pool.recycle(evicted.data);
+            if !frames.is_closed() {
+                stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
         count += 1;
         let elapsed = now.duration_since(start);
@@ -207,6 +380,7 @@ impl VideoDecoder for FfmpegPipeDecoder {
             return Ok(());
         }
         self.terminate();
+        self.clear_startup_packets();
         self.frames.clear();
         if let Err(e) = self.launch(res) {
             self.terminate();
@@ -216,38 +390,48 @@ impl VideoDecoder for FfmpegPipeDecoder {
     }
 
     fn push_packet(&mut self, data: &[u8], _pts_us: Option<u64>, is_keyframe: bool) -> Result<()> {
-        let input = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| Decoder("decoder stopped".into()))?;
-        // With nobuffer, stream probing consumes and discards the first access
-        // unit. Give the probe its own copy or playback stalls until the next IDR.
-        let copies = if self.first_packet && is_keyframe {
-            2
+        if self.has_decoded_frame_in_run() {
+            self.clear_startup_packets();
         } else {
-            1
-        };
-        for _ in 0..copies {
-            input
-                .write_all(data)
-                .map_err(|e| Decoder(format!("writing to FFmpeg: {e}")))?;
+            self.record_startup_packet(data, is_keyframe);
         }
-        self.first_packet = false;
-        Ok(())
+        match self.write_packet(data, is_keyframe) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(res) = self.resolution
+                    && self.can_fallback_to_software()
+                {
+                    return self.fallback_to_software(res, &e.to_string());
+                }
+                Err(e)
+            }
+        }
     }
 
     fn recv_frame(&mut self, timeout: Duration) -> Result<Option<Nv12Frame>> {
         let frame = self.frames.pop_timeout(timeout);
-        if frame.is_none() && self.readers.first().is_some_and(JoinHandle::is_finished) {
+        if frame.is_some() {
+            self.clear_startup_packets();
+            return Ok(frame);
+        }
+        if self.readers.first().is_some_and(JoinHandle::is_finished) {
+            if let Some(res) = self.resolution
+                && self.can_fallback_to_software()
+            {
+                self.fallback_to_software(res, "FFmpeg output closed before first frame")?;
+                return Ok(None);
+            }
             return Err(Decoder("FFmpeg output closed".into()));
         }
-        Ok(frame)
+        Ok(None)
     }
 
     fn shutdown(&mut self) {
         self.control.cancel();
         self.terminate();
+        self.clear_startup_packets();
         self.frames.close();
+        self.pool.clear();
     }
 }
 
@@ -263,6 +447,7 @@ mod tests {
 
     #[test]
     fn incomplete_frames_do_not_enter_queue() {
+        let pool = Nv12BufferPool::new(4);
         let frames = BoundedFrameQueue::new(2);
         let stats = PipelineStats::default();
         let bytes: Vec<_> = (0..23).collect();
@@ -270,6 +455,7 @@ mod tests {
             &bytes[..],
             Resolution::new(2, 2),
             Instant::now(),
+            &pool,
             &frames,
             &stats,
         );
@@ -282,6 +468,73 @@ mod tests {
         assert_eq!(stats.snapshot().frames_decoded, 3);
         assert_eq!(stats.snapshot().frames_dropped, 1);
         assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn pool_reuses_evicted_and_recycled_buffers() {
+        let pool = Nv12BufferPool::new(4);
+        let frames = BoundedFrameQueue::new(2);
+        let stats = PipelineStats::default();
+        let pre = pool.checkout(6);
+        let pre_ptr = pre.as_ptr();
+        pool.recycle(pre);
+
+        // 5 full frames of 6 bytes (2x2 NV12). Only 2 remain in queue (frames 3 and 4).
+        let bytes: Vec<u8> = (0..30).collect();
+        read_frames(
+            &bytes[..],
+            Resolution::new(2, 2),
+            Instant::now(),
+            &pool,
+            &frames,
+            &stats,
+        );
+
+        let f3 = frames.try_pop().unwrap();
+        let f4 = frames.try_pop().unwrap();
+        assert_eq!((f3.sequence, f4.sequence), (3, 4));
+        assert_eq!(stats.snapshot().frames_decoded, 5);
+        assert_eq!(stats.snapshot().frames_dropped, 3);
+
+        // The evicted frame buffers were recycled back into the pool, including pre_ptr.
+        // Recycle the popped frames as a consumer would, then verify reuse.
+        let f3_ptr = f3.data.as_ptr();
+        pool.recycle(f3.data);
+        pool.recycle(f4.data);
+
+        let mut seen_ptrs = Vec::new();
+        for _ in 0..4 {
+            seen_ptrs.push(pool.checkout(6).as_ptr());
+        }
+        assert!(
+            seen_ptrs.contains(&pre_ptr),
+            "expected pre-allocated buffer pointer to be reused via eviction recycling"
+        );
+        assert!(
+            seen_ptrs.contains(&f3_ptr),
+            "expected consumer-recycled buffer pointer to be reused"
+        );
+    }
+
+    #[test]
+    fn ffmpeg_args_select_quiet_software_or_d3d11va_before_format() {
+        let sw = ffmpeg_args(false);
+        let sw_fmt_pos = sw.windows(2).position(|w| w == ["-f", "h264"]).unwrap();
+        let sw_threads_pos = sw
+            .windows(2)
+            .position(|w| w == ["-threads", "2"])
+            .expect("quiet software mode must pass -threads 2");
+        assert!(sw_threads_pos < sw_fmt_pos);
+        assert!(!sw.contains(&"-hwaccel"));
+
+        let hw = ffmpeg_args(true);
+        let hw_fmt_pos = hw.windows(2).position(|w| w == ["-f", "h264"]).unwrap();
+        let hw_accel_pos = hw
+            .windows(2)
+            .position(|w| w == ["-hwaccel", "d3d11va"])
+            .expect("hardware decode mode must pass -hwaccel d3d11va");
+        assert!(hw_accel_pos < hw_fmt_pos);
+        assert!(!hw.contains(&"-threads"));
     }
 
     #[test]
