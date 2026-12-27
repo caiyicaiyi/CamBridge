@@ -96,6 +96,11 @@ impl FfmpegPipeDecoder {
                 "rawvideo",
                 "-pix_fmt",
                 "nv12",
+                // Raw Annex-B carries no scrcpy PTS. FFmpeg may infer frame
+                // durations of 1/1200000 s and drop nearly every frame when
+                // synchronizing to a nominal output rate. Keep every picture.
+                "-fps_mode",
+                "passthrough",
                 "pipe:1",
             ])
             .stdin(Stdio::piped())
@@ -288,6 +293,89 @@ mod tests {
         }
     }
 
+    fn synthetic_h264(path: &Path, w: u32, h: u32, options: &[&str]) -> Vec<u8> {
+        let stream = hidden_command(path)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=size={w}x{h}:rate=30"),
+                "-frames:v",
+                "40",
+                "-c:v",
+                "libx264",
+                "-tune",
+                "zerolatency",
+                "-g",
+                "300",
+            ])
+            .args(options)
+            .args(["-f", "h264", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(
+            stream.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stream.stderr)
+        );
+        stream.stdout
+    }
+
+    #[test]
+    #[ignore = "requires local FFmpeg with libx264"]
+    fn non_aud_short_timestamps_keep_decoding() {
+        let path = crate::tools::find_ffmpeg(&Default::default()).unwrap();
+        // Reproduce the phone's 1200k tbr and a single slice per picture.
+        // Regular x264 timing hides the output synchronizer's frame drops.
+        let stream = synthetic_h264(
+            &path,
+            128,
+            96,
+            &[
+                "-x264-params",
+                "aud=0:threads=1",
+                "-bsf:v",
+                "h264_metadata=tick_rate=2400000/1",
+            ],
+        );
+        let mut offsets = vec![0];
+        for (i, bytes) in stream.windows(4).enumerate() {
+            if bytes[..3] == [0, 0, 1] {
+                let nal_type = bytes[3] & 0x1f;
+                assert_ne!(nal_type, 9, "unexpected access unit delimiter");
+                // Keep SPS, PPS, SEI and the first IDR together.
+                if nal_type == 1 {
+                    // Include the leading zero of a four-byte start code.
+                    offsets.push(if i > 0 && stream[i - 1] == 0 {
+                        i - 1
+                    } else {
+                        i
+                    });
+                }
+            }
+        }
+        offsets.push(stream.len());
+        assert_eq!(offsets.len(), 41);
+        let mut decoder = FfmpegPipeDecoder::new(&path, 128, 96).unwrap();
+        for (i, range) in offsets.windows(2).enumerate() {
+            decoder
+                .push_packet(&stream[range[0]..range[1]], None, i == 0)
+                .unwrap();
+        }
+        // Keep stdin open, as in live capture. Allow for parser and encoder delay.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while decoder.stats.snapshot().frames_decoded < 35 && Instant::now() < deadline {
+            decoder.recv_frame(Duration::from_millis(50)).unwrap();
+        }
+        let decoded = decoder.stats.snapshot().frames_decoded;
+        assert!(
+            decoded >= 35,
+            "only {decoded} of 40 pictures reached stdout"
+        );
+    }
+
     #[test]
     #[ignore = "requires local FFmpeg with libx264"]
     fn synthetic_h264_restart() {
@@ -295,48 +383,19 @@ mod tests {
         let mut decoder = FfmpegPipeDecoder::new(&path, 128, 96).unwrap();
         let mut previous = None;
         for (w, h) in [(128, 96), (96, 128)] {
-            let stream = hidden_command(&path)
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("testsrc2=size={w}x{h}:rate=30"),
-                    "-frames:v",
-                    "40",
-                    "-c:v",
-                    "libx264",
-                    "-tune",
-                    "zerolatency",
-                    "-g",
-                    "300",
-                    "-x264-params",
-                    "aud=1",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                stream.status.success(),
-                "{}",
-                String::from_utf8_lossy(&stream.stderr)
-            );
+            let stream = synthetic_h264(&path, w, h, &["-x264-params", "aud=1"]);
             decoder.reconfigure(w, h).unwrap();
             assert!(decoder.frames.is_empty());
             let offsets: Vec<_> = stream
-                .stdout
                 .windows(5)
                 .enumerate()
                 .filter_map(|(i, b)| (b == [0, 0, 0, 1, 9]).then_some(i))
-                .chain([stream.stdout.len()])
+                .chain([stream.len()])
                 .collect();
             assert_eq!(offsets.len(), 41);
             for (i, range) in offsets.windows(2).enumerate() {
                 decoder
-                    .push_packet(&stream.stdout[range[0]..range[1]], None, i == 0)
+                    .push_packet(&stream[range[0]..range[1]], None, i == 0)
                     .unwrap();
             }
             let frame = decoder.recv_frame(Duration::from_secs(3)).unwrap().unwrap();
