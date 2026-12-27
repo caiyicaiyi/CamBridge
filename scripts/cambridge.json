@@ -1,22 +1,22 @@
 {
-    "version": "0.1.0",
-    "description": "Native Windows Rust virtual camera bridge turning an Android phone USB camera into OBS Virtual Camera without OBS Studio or scrcpy GUI windows.",
+    "version": "0.2.0",
+    "description": "Ultra-lightweight native Windows Rust virtual camera bridge (Win32 UI + Windows Media Foundation H.264 + OBS Virtual Camera SHM) with zero OBS Studio, scrcpy GUI, or FFmpeg dependency.",
     "homepage": "https://github.com/cambridge-local/cambridge",
     "license": "MIT",
     "notes": [
-        "CamBridge requires ADB, scrcpy (5.2), FFmpeg, and the registered OBS Virtual Camera DirectShow filter.",
-        "To install OBS Virtual Camera without running OBS Studio, install obs-studio and run its virtualcam-install.bat once."
+        "CamBridge v0.2 uses Windows built-in Media Foundation for H.264 decoding and pure Win32 for its GUI/tray.",
+        "Only ADB, scrcpy-server (5.2), and the registered OBS Virtual Camera DirectShow filter are required (FFmpeg is optional fallback)."
     ],
     "suggest": {
         "ADB": "adb",
         "scrcpy": "scrcpy",
-        "FFmpeg": "ffmpeg",
-        "OBS Studio (for OBS Virtual Camera driver)": "extras/obs-studio"
+        "OBS Studio (for OBS Virtual Camera driver)": "extras/obs-studio",
+        "FFmpeg (optional fallback decoder)": "ffmpeg"
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.1.0/cambridge-0.1.0-win64.zip",
-            "hash": "6a6b087fff0cc11e7899c9ec4fb3caad9a5cdc573cb50e8c7e609ab45566435a"
+            "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.2.0/cambridge-0.2.0-win64.zip",
+            "hash": "2527b5725f833bb85683cf188d315bf42fb08463a279750d02995fc1b76ae047"
         }
     },
     "bin": "cambridge.exe",

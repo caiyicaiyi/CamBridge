@@ -34,9 +34,12 @@
 | Phase 4B Hardening (`task_fa41de0fd3dd`) | `ctx_8c871d257acd` / `fix-review-findings` | Codex `gpt-6.3-astra` (`high`) | Merged & Release Verified |
 | Opt-A Decoder/Pool (`task_8616efd11e3a`) | `ctx_974775278660` / `opt-decoder-vcam-2` | Antigravity `gemini-helium` (`high`) | Merged & Verified (`f362bc6`) |
 | Opt-B Tray Daemon/GUI (`task_43de4f21a8a3`) | `ctx_fb80203043b8` / `opt-daemon-ui` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Benchmarked (`0497261`) |
+| Phase 6 Native MF Decoder (`task_326c7632b913`) | `ctx_8bb16c6f2d10` / `feat-mf-decoder` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Verified (`9a6be8a`) |
+| Phase 8A Wireless/Camera2 (`task_dfbc50a6d22d`) | `ctx_d06ff8817781` / `feat-p2-scrcpy` | Antigravity `gemini-helium` (`high`) | Merged & Verified (`b37443b`) |
+| Phase 7 Pure Win32 UI (`task_e312d73df20f`) | `ctx_32950b7f23ac` / `feat-win32-ui` | Antigravity `gemini-helium` (`high`) | Merged & Hardware Benchmarked (`4aca4f1`) |
 
-## Release Artifacts
-- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (6.27 MB)
-- Package: `dist/cambridge-0.1.0-win64.zip` (`SHA256: 6a6b087fff0cc11e7899c9ec4fb3caad9a5cdc573cb50e8c7e609ab45566435a`)
+## Release Artifacts (v0.2.0)
+- Binary: `target/x86_64-pc-windows-gnullvm/release/cambridge.exe` (**2.70 MB**, single-process, zero FFmpeg / zero OpenGL)
+- Package: `dist/cambridge-0.2.0-win64.zip` (`SHA256: 2527b5725f833bb85683cf188d315bf42fb08463a279750d02995fc1b76ae047`)
 - Build script: `scripts/build-release.ps1`
 - Scoop manifest: `scripts/cambridge.json`
