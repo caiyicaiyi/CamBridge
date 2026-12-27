@@ -319,8 +319,9 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.engine.set_preview_active(false);
         self.desktop.quitting.store(true, Ordering::Release);
+        self.engine.request_stop();
+        self.engine.set_preview_active(false);
         let _ = self.desktop.commands.try_send(IpcCommand::Quit);
         if let Some(job) = self.camera_job.take() {
             let _ = job.join();

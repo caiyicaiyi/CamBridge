@@ -220,8 +220,9 @@ impl App {
             {
                 let engine = self.engine.clone();
                 let id = self.selected_device();
+                let quitting = self.desktop.quitting.clone();
                 self.camera_job = Some(std::thread::spawn(move || {
-                    let result = engine.list_cameras(id.as_deref());
+                    let result = engine.list_cameras_cancellable(id.as_deref(), Some(&quitting));
                     (id, result)
                 }));
             }

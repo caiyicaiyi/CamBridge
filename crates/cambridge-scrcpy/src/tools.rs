@@ -1,6 +1,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use cambridge_core::{AppConfig, CamBridgeError, Result};
 
@@ -105,12 +107,18 @@ fn parse_version(text: &str) -> Option<String> {
 }
 
 pub fn detect_version(server: &Path) -> String {
+    detect_version_cancellable(server, None)
+}
+
+pub fn detect_version_cancellable(server: &Path, cancel: Option<&AtomicBool>) -> String {
     let exe = server.with_file_name("scrcpy.exe");
     if exe.is_file()
-        && let Ok(output) = hidden_command(&exe).arg("--version").output()
-        && output.status.success()
-        && let Some(version) = parse_version(&String::from_utf8_lossy(&output.stdout))
-            .or_else(|| parse_version(&String::from_utf8_lossy(&output.stderr)))
+        && let Ok((stdout, stderr)) = crate::adb::run_piped(
+            hidden_command(&exe).arg("--version"),
+            Duration::from_secs(3),
+            cancel,
+        )
+        && let Some(version) = parse_version(&stdout).or_else(|| parse_version(&stderr))
     {
         return version;
     }
@@ -118,11 +126,18 @@ pub fn detect_version(server: &Path) -> String {
 }
 
 pub fn discover_tools(cfg: &AppConfig) -> Result<ToolPaths> {
+    discover_tools_cancellable(cfg, None)
+}
+
+pub(crate) fn discover_tools_cancellable(
+    cfg: &AppConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<ToolPaths> {
     let adb = find_adb(cfg)?;
     let scrcpy_server = find_scrcpy_server(cfg)?;
     Ok(ToolPaths {
         adb,
-        scrcpy_version: detect_version(&scrcpy_server),
+        scrcpy_version: detect_version_cancellable(&scrcpy_server, cancel),
         scrcpy_server,
         ffmpeg: find_ffmpeg(cfg)?,
     })

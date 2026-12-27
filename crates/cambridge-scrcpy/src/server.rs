@@ -1,11 +1,12 @@
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use cambridge_core::{CamBridgeError, CameraFacing, CameraInfo, CameraSize, Result};
 
-use crate::adb::{AdbClient, SERVER_PATH};
+use crate::adb::{AdbClient, ChildPipe, RemoteServer, SERVER_TIMEOUT, run_piped};
 use crate::{CaptureOptions, ToolPaths};
 
 fn size(s: &str) -> Option<CameraSize> {
@@ -81,32 +82,44 @@ fn shell_value(value: &str) -> String {
     }
 }
 
-fn server_command(adb: &AdbClient, tools: &ToolPaths, serial: &str) -> Command {
+fn server_command(adb: &AdbClient, tools: &ToolPaths, serial: &str, remote: &str) -> Command {
     let mut cmd = adb.device(serial);
     cmd.arg("shell")
-        .arg(format!("CLASSPATH={SERVER_PATH}"))
+        .arg(format!("CLASSPATH={remote}"))
         .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
         .arg(shell_value(&tools.scrcpy_version));
     cmd
 }
 
 pub fn list_cameras(adb: &AdbClient, tools: &ToolPaths, serial: &str) -> Result<Vec<CameraInfo>> {
-    adb.push_server(serial, &tools.scrcpy_server)?;
-    let output = server_command(adb, tools, serial)
-        .args([
+    list_cameras_cancellable(adb, tools, serial, None)
+}
+
+pub fn list_cameras_cancellable(
+    adb: &AdbClient,
+    tools: &ToolPaths,
+    serial: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<CameraInfo>> {
+    let remote = adb.push_server(serial, &tools.scrcpy_server, cancel)?;
+    let (stdout, stderr) = run_piped(
+        server_command(adb, tools, serial, remote.path()).args([
             "log_level=info",
             "list_cameras=true",
             "list_camera_sizes=true",
             "cleanup=true",
-        ])
-        .output()?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        ]),
+        SERVER_TIMEOUT,
+        cancel,
+    )
+    .map_err(|e| match e {
+        CamBridgeError::Adb(message) if is_camera_error(&message) => server_error(&message),
+        other => other,
+    })?;
+    remote.started();
+    let text = format!("{stdout}\n{stderr}");
     let cameras = parse_cameras(&text);
-    if !output.status.success() || cameras.is_empty() && text.lines().any(is_camera_error) {
+    if cameras.is_empty() && text.lines().any(is_camera_error) {
         return Err(server_error(text.trim()));
     }
     Ok(cameras)
@@ -148,15 +161,19 @@ pub(crate) struct Diagnostics(Arc<Mutex<Option<String>>>);
 
 impl Diagnostics {
     fn read(&self, pipe: impl Read) {
-        for line in BufReader::new(pipe)
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
+        let mut reader = BufReader::new(pipe);
+        loop {
+            // Split excessively long lines so even an unterminated log is bounded.
+            let mut line = String::new();
+            if !matches!(reader.by_ref().take(64 * 1024).read_line(&mut line), Ok(n) if n > 0) {
+                break;
+            }
+            let line = line.trim_end();
             tracing::info!(target: "scrcpy_server", "{line}");
-            if is_camera_error(&line) || line.contains("ERROR") || line.contains("Exception") {
+            if is_camera_error(line) || line.contains("ERROR") || line.contains("Exception") {
                 let mut error = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                if error.is_none() || is_camera_error(&line) {
-                    *error = Some(line);
+                if error.is_none() || is_camera_error(line) {
+                    *error = Some(line.to_owned());
                 }
             }
         }
@@ -173,6 +190,7 @@ impl Diagnostics {
 
 pub struct ScrcpyServerProcess {
     child: Child,
+    finished: Arc<AtomicBool>,
     readers: Vec<JoinHandle<()>>,
     pub(crate) diagnostics: Diagnostics,
 }
@@ -184,8 +202,9 @@ impl ScrcpyServerProcess {
         opts: &CaptureOptions,
         scid: u32,
         forward: bool,
+        remote: &RemoteServer<'_>,
     ) -> Result<Self> {
-        let mut cmd = server_command(adb, &opts.tool_paths, serial);
+        let mut cmd = server_command(adb, &opts.tool_paths, serial, remote.path());
         cmd.arg(format!("scid={scid:08x}"))
             .args([
                 "log_level=info",
@@ -209,19 +228,22 @@ impl ScrcpyServerProcess {
             .spawn()?;
         let mut server = Self {
             child,
+            finished: Arc::default(),
             readers: vec![],
             diagnostics: Diagnostics::default(),
         };
         let stdout = server.child.stdout.take().unwrap();
         let stderr = server.child.stderr.take().unwrap();
         let log = server.diagnostics.clone();
-        server
-            .readers
-            .push(thread::Builder::new().spawn(move || log.read(stdout))?);
+        let finished = server.finished.clone();
+        server.readers.push(
+            thread::Builder::new().spawn(move || log.read(ChildPipe::new(stdout, &finished)))?,
+        );
         let log = server.diagnostics.clone();
-        server
-            .readers
-            .push(thread::Builder::new().spawn(move || log.read(stderr))?);
+        let finished = server.finished.clone();
+        server.readers.push(
+            thread::Builder::new().spawn(move || log.read(ChildPipe::new(stderr, &finished)))?,
+        );
         Ok(server)
     }
 
@@ -240,7 +262,9 @@ impl ScrcpyServerProcess {
     }
 
     fn join(&mut self) {
+        self.finished.store(true, Ordering::Release);
         for reader in self.readers.drain(..) {
+            reader.thread().unpark();
             let _ = reader.join();
         }
     }
@@ -257,6 +281,49 @@ impl Drop for ScrcpyServerProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_invocation_pushes_launches_and_cleans_only_its_own_jar() {
+        let dir = std::env::temp_dir().join(format!("cambridge-jar-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("adb.cmd");
+        let log = dir.join("calls");
+        std::fs::write(
+            &script,
+            r#"@echo off
+echo %*>>"%~dp0calls"
+if "%~3"=="push" exit /b 0
+if "%~4"=="rm" exit /b 0
+exit /b 1
+"#,
+        )
+        .unwrap();
+        let adb = AdbClient::new(&script);
+        let tools = ToolPaths {
+            adb: adb.adb_path.clone(),
+            scrcpy_server: "scrcpy-server".into(),
+            scrcpy_version: "5.2".into(),
+            ffmpeg: "ffmpeg".into(),
+        };
+        for _ in 0..2 {
+            assert!(list_cameras(&adb, &tools, "test").is_err());
+        }
+        let calls = std::fs::read_to_string(&log).unwrap().replace('"', "");
+        std::fs::remove_file(log).unwrap();
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let lines: Vec<_> = calls.lines().map(str::trim).collect();
+        assert_eq!(lines.len(), 6, "{calls}");
+        assert_ne!(lines[0], lines[3]);
+        for [push, launch, cleanup] in lines.as_chunks::<3>().0 {
+            let path = push.strip_prefix("-s test push scrcpy-server ").unwrap();
+            assert!(
+                path.starts_with("/data/local/tmp/cambridge-scrcpy-") && path.ends_with(".jar")
+            );
+            assert!(launch.starts_with(&format!("-s test shell CLASSPATH={path} app_process ")));
+            assert_eq!(*cleanup, format!("-s test shell rm -f {path}"));
+        }
+    }
 
     #[test]
     fn camera_modes() {

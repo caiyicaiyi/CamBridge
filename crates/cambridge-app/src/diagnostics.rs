@@ -1,24 +1,25 @@
 use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
 
 use cambridge_core::{
     AndroidDevice, AppConfig, DeviceState, DiagnosticCheck, DiagnosticSeverity, DiagnosticsReport,
     Result,
 };
 use cambridge_scrcpy::{
-    AdbClient, ToolPaths, find_adb, find_ffmpeg, find_scrcpy_server, list_cameras,
-    tools::detect_version,
+    AdbClient, ToolPaths, find_adb, find_ffmpeg, find_scrcpy_server,
+    server::list_cameras_cancellable, tools::detect_version_cancellable,
 };
 use cambridge_vcam::{is_obs_virtual_camera_installed, is_virtual_camera_busy};
 
 use DiagnosticSeverity::{Error, Ok as Pass, Warning};
 
 /// Camera enumeration only runs ADB and the server, even if FFmpeg is missing.
-pub(crate) fn camera_tools(cfg: &AppConfig) -> Result<ToolPaths> {
+pub(crate) fn camera_tools(cfg: &AppConfig, cancel: Option<&AtomicBool>) -> Result<ToolPaths> {
     let adb = find_adb(cfg)?;
     let scrcpy_server = find_scrcpy_server(cfg)?;
     Ok(ToolPaths {
         adb,
-        scrcpy_version: detect_version(&scrcpy_server),
+        scrcpy_version: detect_version_cancellable(&scrcpy_server, cancel),
         scrcpy_server,
         ffmpeg: Default::default(),
     })
@@ -35,6 +36,13 @@ pub fn device_summary(device: &AndroidDevice) -> String {
 }
 
 pub fn run_diagnostics(cfg: &AppConfig) -> DiagnosticsReport {
+    run_diagnostics_cancellable(cfg, None)
+}
+
+pub fn run_diagnostics_cancellable(
+    cfg: &AppConfig,
+    cancel: Option<&AtomicBool>,
+) -> DiagnosticsReport {
     let mut report = DiagnosticsReport::default();
     let mut add = |name: &str, severity, detail: String| {
         report.checks.push(DiagnosticCheck {
@@ -74,7 +82,10 @@ pub fn run_diagnostics(cfg: &AppConfig) -> DiagnosticsReport {
     let adb = find_adb(cfg);
     let server = find_scrcpy_server(cfg);
     let ffmpeg = find_ffmpeg(cfg);
-    let version = server.as_ref().map(|path| detect_version(path)).ok();
+    let version = server
+        .as_ref()
+        .map(|path| detect_version_cancellable(path, cancel))
+        .ok();
     for (name, result) in [
         ("ADB", &adb),
         ("scrcpy-server", &server),
@@ -96,7 +107,7 @@ pub fn run_diagnostics(cfg: &AppConfig) -> DiagnosticsReport {
 
     if let Ok(path) = adb {
         let client = AdbClient::new(&path);
-        match client.list_devices() {
+        match client.list_devices_cancellable(cancel) {
             Err(e) => add("安卓设备", Error, format!("枚举失败，{e}")),
             Ok(devices) => {
                 for device in &devices {
@@ -118,7 +129,7 @@ pub fn run_diagnostics(cfg: &AppConfig) -> DiagnosticsReport {
                             scrcpy_version,
                             ffmpeg: ffmpeg.unwrap_or_default(),
                         };
-                        match list_cameras(&client, &tools, &device.serial) {
+                        match list_cameras_cancellable(&client, &tools, &device.serial, cancel) {
                             Ok(cameras) if cameras.is_empty() => {
                                 add("摄像头", Error, "未找到可用摄像头".into())
                             }
