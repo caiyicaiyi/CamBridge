@@ -200,8 +200,8 @@ fn server_args(opts: &CaptureOptions, scid: u32, forward: bool) -> Vec<String> {
         format!("scid={scid:08x}"),
         "log_level=info".to_owned(),
         "video=true".to_owned(),
-        "audio=false".to_owned(),
-        "control=false".to_owned(),
+        "control=true".to_owned(),
+        "clipboard_autosync=false".to_owned(),
         "video_source=camera".to_owned(),
         format!("camera_id={}", shell_value(&opts.camera_id)),
         format!("camera_size={}x{}", opts.width, opts.height),
@@ -210,6 +210,13 @@ fn server_args(opts: &CaptureOptions, scid: u32, forward: bool) -> Vec<String> {
         "video_codec=h264".to_owned(),
         "cleanup=true".to_owned(),
     ];
+    if opts.audio {
+        args.push("audio=true".to_owned());
+        args.push("audio_source=mic".to_owned());
+        args.push("audio_codec=raw".to_owned());
+    } else {
+        args.push("audio=false".to_owned());
+    }
     if (opts.camera_zoom - 1.0).abs() > 0.005 {
         args.push(format!("camera_zoom={:.2}", opts.camera_zoom));
     }
@@ -395,7 +402,7 @@ exit /b 1
 
     #[test]
     fn server_args_include_camera_hardware_controls() {
-        let base_opts = |zoom: f32, torch: bool, high_speed: bool| CaptureOptions {
+        let base_opts = |zoom: f32, torch: bool, high_speed: bool, audio: bool| CaptureOptions {
             serial: None,
             camera_id: "0".into(),
             width: 1920,
@@ -403,6 +410,10 @@ exit /b 1
             fps: 30,
             bitrate: 16_000_000,
             codec: "h264".into(),
+            audio,
+            audio_output_device: None,
+            audio_gain: 1.0,
+            audio_muted: false,
             decoder_backend: cambridge_core::DecoderBackend::Auto,
             hardware_decode: false,
             camera_zoom: zoom,
@@ -416,22 +427,34 @@ exit /b 1
             },
         };
 
-        let defaults = server_args(&base_opts(1.0, false, false), 0x1234, false);
+        let defaults = server_args(&base_opts(1.0, false, false, false), 0x1234, false);
+        assert!(defaults.contains(&"control=true".to_owned()));
+        assert!(defaults.contains(&"clipboard_autosync=false".to_owned()));
+        assert!(defaults.contains(&"audio=false".to_owned()));
+        assert!(!defaults.contains(&"audio=true".to_owned()));
+        assert!(!defaults.contains(&"audio_source=mic".to_owned()));
+        assert!(!defaults.contains(&"audio_codec=raw".to_owned()));
         assert!(!defaults.iter().any(|a| a.starts_with("camera_zoom=")));
         assert!(!defaults.contains(&"camera_torch=true".to_owned()));
         assert!(!defaults.contains(&"camera_high_speed=true".to_owned()));
         assert!(!defaults.contains(&"tunnel_forward=true".to_owned()));
 
-        let near_default = server_args(&base_opts(1.004, false, false), 0x1234, false);
+        let near_default = server_args(&base_opts(1.004, false, false, false), 0x1234, false);
         assert!(!near_default.iter().any(|a| a.starts_with("camera_zoom=")));
 
-        let wide = server_args(&base_opts(0.65, true, false), 0x1234, true);
+        let wide = server_args(&base_opts(0.65, true, false, true), 0x1234, true);
+        assert!(wide.contains(&"control=true".to_owned()));
+        assert!(wide.contains(&"clipboard_autosync=false".to_owned()));
+        assert!(wide.contains(&"audio=true".to_owned()));
+        assert!(wide.contains(&"audio_source=mic".to_owned()));
+        assert!(wide.contains(&"audio_codec=raw".to_owned()));
+        assert!(!wide.contains(&"audio=false".to_owned()));
         assert!(wide.contains(&"camera_zoom=0.65".to_owned()));
         assert!(wide.contains(&"camera_torch=true".to_owned()));
         assert!(!wide.contains(&"camera_high_speed=true".to_owned()));
         assert!(wide.contains(&"tunnel_forward=true".to_owned()));
 
-        let telephoto_hs = server_args(&base_opts(2.5, false, true), 0x1234, false);
+        let telephoto_hs = server_args(&base_opts(2.5, false, true, false), 0x1234, false);
         assert!(telephoto_hs.contains(&"camera_zoom=2.50".to_owned()));
         assert!(!telephoto_hs.contains(&"camera_torch=true".to_owned()));
         assert!(telephoto_hs.contains(&"camera_high_speed=true".to_owned()));
