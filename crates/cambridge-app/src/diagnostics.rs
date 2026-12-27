@@ -2,8 +2,8 @@ use std::fmt::Write;
 use std::sync::atomic::AtomicBool;
 
 use cambridge_core::{
-    AndroidDevice, AppConfig, DeviceState, DiagnosticCheck, DiagnosticSeverity, DiagnosticsReport,
-    Result,
+    AndroidDevice, AppConfig, DecoderBackend, DeviceState, DiagnosticCheck, DiagnosticSeverity,
+    DiagnosticsReport, Result,
 };
 use cambridge_scrcpy::{
     AdbClient, ToolPaths, find_adb, find_ffmpeg, find_scrcpy_server,
@@ -39,6 +39,37 @@ pub fn run_diagnostics(cfg: &AppConfig) -> DiagnosticsReport {
     run_diagnostics_cancellable(cfg, None)
 }
 
+pub fn decoder_check(cfg: &AppConfig) -> DiagnosticCheck {
+    let detail = match cfg.decoder_backend {
+        DecoderBackend::Auto => {
+            "自动（优先 Windows 原生 Media Foundation · CMSH264DecoderMFT）".into()
+        }
+        DecoderBackend::MediaFoundation => {
+            "Windows 原生 Media Foundation（CMSH264DecoderMFT，无需 FFmpeg）".into()
+        }
+        DecoderBackend::Ffmpeg => {
+            if cfg.hardware_decode {
+                "FFmpeg 管道（已启用 D3D11VA 硬解）".into()
+            } else {
+                "FFmpeg 管道（CPU 软件解码）".into()
+            }
+        }
+    };
+    DiagnosticCheck {
+        name: "解码引擎".into(),
+        severity: Pass,
+        detail,
+    }
+}
+
+pub fn ffmpeg_missing_severity(backend: DecoderBackend) -> DiagnosticSeverity {
+    if backend == DecoderBackend::Ffmpeg {
+        Error
+    } else {
+        Warning
+    }
+}
+
 pub fn run_diagnostics_cancellable(
     cfg: &AppConfig,
     cancel: Option<&AtomicBool>,
@@ -60,6 +91,8 @@ pub fn run_diagnostics_cancellable(
         ),
         Err(e) => add("配置", Error, e.to_string()),
     }
+    let decoder = decoder_check(cfg);
+    add(&decoder.name, decoder.severity, decoder.detail);
     if is_obs_virtual_camera_installed() {
         add("OBS 虚拟摄像头", Pass, "已注册".into());
     } else {
@@ -86,11 +119,7 @@ pub fn run_diagnostics_cancellable(
         .as_ref()
         .map(|path| detect_version_cancellable(path, cancel))
         .ok();
-    for (name, result) in [
-        ("ADB", &adb),
-        ("scrcpy-server", &server),
-        ("FFmpeg", &ffmpeg),
-    ] {
+    for (name, result) in [("ADB", &adb), ("scrcpy-server", &server)] {
         match result {
             Ok(path) => {
                 let mut detail = path.display().to_string();
@@ -102,6 +131,24 @@ pub fn run_diagnostics_cancellable(
                 add(name, Pass, detail);
             }
             Err(e) => add(name, Error, format!("未找到工具，{e}")),
+        }
+    }
+    match &ffmpeg {
+        Ok(path) => {
+            let mut detail = path.display().to_string();
+            if cfg.decoder_backend != DecoderBackend::Ffmpeg {
+                detail.push_str("（可选备用回退）");
+            }
+            add("FFmpeg", Pass, detail);
+        }
+        Err(e) => {
+            let severity = ffmpeg_missing_severity(cfg.decoder_backend);
+            let detail = if severity == Warning {
+                format!("未找到（可选回退；默认使用 Windows 原生 Media Foundation），{e}")
+            } else {
+                format!("未找到工具，{e}")
+            };
+            add("FFmpeg", severity, detail);
         }
     }
 
@@ -196,5 +243,27 @@ mod tests {
         assert!(text.contains("[注意] 设备　A · 未授权"));
         assert!(text.contains("[注意] 设备　B · 离线"));
         assert!(text.contains("[正常] 设备　C · 在线"));
+    }
+
+    #[test]
+    fn decoder_check_and_missing_ffmpeg_severity() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.decoder_backend, DecoderBackend::Auto);
+        let auto = decoder_check(&cfg);
+        assert_eq!(auto.name, "解码引擎");
+        assert_eq!(auto.severity, Pass);
+        assert!(auto.detail.contains("Media Foundation"));
+        assert_eq!(ffmpeg_missing_severity(cfg.decoder_backend), Warning);
+
+        cfg.decoder_backend = DecoderBackend::MediaFoundation;
+        assert_eq!(decoder_check(&cfg).severity, Pass);
+        assert_eq!(ffmpeg_missing_severity(cfg.decoder_backend), Warning);
+
+        cfg.decoder_backend = DecoderBackend::Ffmpeg;
+        cfg.hardware_decode = true;
+        let ff = decoder_check(&cfg);
+        assert_eq!(ff.severity, Pass);
+        assert!(ff.detail.contains("D3D11VA"));
+        assert_eq!(ffmpeg_missing_severity(cfg.decoder_backend), Error);
     }
 }

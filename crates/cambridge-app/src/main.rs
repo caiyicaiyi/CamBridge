@@ -18,7 +18,6 @@ use cambridge_app::{
     cli::CliArgs,
     diagnostics::{device_summary, format_diagnostics_report, run_diagnostics},
     ipc::{INSTANCE_NAME, IpcServer, SingleInstanceGuard, send_ipc_command},
-    preview_shm::PreviewShmWriter,
     release_private_console,
 };
 use cambridge_core::{
@@ -67,12 +66,12 @@ fn run(args: CliArgs) -> Result<()> {
     if let Some(cmd) = args.remote_command() {
         return remote(cmd);
     }
-    // On-demand GUI process: no SingleInstanceGuard, no TrayIcon, no BridgeEngine.
-    if args.ui_window {
-        release_private_console();
-        return ui::launch_ui_window(args.open_settings);
-    }
-    let _guard = if args.diagnose || args.list_devices || args.list_cameras {
+    let is_utility_cli = args.diagnose
+        || args.list_devices
+        || args.list_cameras
+        || args.wireless_connect.is_some()
+        || args.wireless_enable;
+    let _guard = if is_utility_cli {
         None
     } else {
         let Some(guard) = SingleInstanceGuard::acquire(INSTANCE_NAME)? else {
@@ -117,6 +116,18 @@ fn run(args: CliArgs) -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(target) = args.wireless_connect.as_deref() {
+        let engine = BridgeEngine::new(cfg);
+        let addr = engine.connect_wireless(target)?;
+        println!("已连接无线 ADB：{addr}");
+        return Ok(());
+    }
+    if args.wireless_enable {
+        let engine = BridgeEngine::new(cfg);
+        let addr = engine.enable_wireless_from_usb(args.serial.as_deref(), 5555)?;
+        println!("{addr}");
+        return Ok(());
+    }
     if args.list_devices || args.list_cameras {
         let engine = BridgeEngine::new(cfg);
         if args.list_devices {
@@ -155,12 +166,7 @@ fn run(args: CliArgs) -> Result<()> {
         run_console(engine, true, Some(seconds))
     } else {
         release_private_console();
-        if let Ok(writer) = PreviewShmWriter::create() {
-            engine.attach_preview_shm(writer);
-        } else {
-            engine.logs().warn("无法创建预览共享内存，实时预览将不可用");
-        }
-        tray::run_daemon(engine, auto_start, !args.tray)
+        ui::run_app(engine, auto_start, !args.tray)
     }
 }
 

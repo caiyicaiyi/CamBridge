@@ -21,10 +21,10 @@ use cambridge_vcam::{
     nv12_to_rgba_downscaled,
 };
 
-use crate::{
-    diagnostics::camera_tools,
-    preview_shm::{MAX_PREVIEW_HEIGHT, MAX_PREVIEW_WIDTH, PreviewShmWriter},
-};
+use crate::diagnostics::camera_tools;
+
+pub const MAX_PREVIEW_WIDTH: u32 = 640;
+pub const MAX_PREVIEW_HEIGHT: u32 = 360;
 
 const POLL: Duration = Duration::from_millis(100);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
@@ -46,10 +46,10 @@ struct Shared {
     config: Mutex<AppConfig>,
     transform: Mutex<TransformConfig>,
     state: Mutex<PipelineState>,
+    active_decoder: Mutex<Option<String>>,
     stats: Arc<PipelineStats>,
     logs: LogBuffer,
     preview: Mutex<Option<RgbaFrame>>,
-    preview_shm: Mutex<Option<PreviewShmWriter>>,
     preview_active: AtomicBool,
     preview_epoch: Instant,
     preview_lease_until_ms: AtomicU64,
@@ -63,10 +63,10 @@ impl BridgeEngine {
                 transform: Mutex::new(config.transform),
                 config: Mutex::new(config),
                 state: Mutex::default(),
+                active_decoder: Mutex::default(),
                 stats: Arc::default(),
                 logs: LogBuffer::new(256),
                 preview: Mutex::default(),
-                preview_shm: Mutex::default(),
                 preview_active: AtomicBool::new(false),
                 preview_epoch: Instant::now(),
                 preview_lease_until_ms: AtomicU64::new(0),
@@ -74,11 +74,6 @@ impl BridgeEngine {
             }),
             worker: Mutex::default(),
         }
-    }
-
-    pub fn attach_preview_shm(&self, writer: PreviewShmWriter) {
-        writer.set_active(self.shared.preview_active.load(Acquire));
-        *lock(&self.shared.preview_shm) = Some(writer);
     }
 
     pub fn start(&self) -> Result<()> {
@@ -175,6 +170,13 @@ impl BridgeEngine {
     }
 
     pub fn take_preview_frame(&self) -> Option<RgbaFrame> {
+        if self.shared.preview_active.load(Acquire) {
+            let until = self
+                .shared
+                .now_ms()
+                .saturating_add(PREVIEW_LEASE_DURATION.as_millis() as u64);
+            self.shared.preview_lease_until_ms.store(until, Release);
+        }
         lock(&self.shared.preview).take()
     }
 
@@ -192,7 +194,7 @@ impl BridgeEngine {
             stats: self.stats(),
             config: self.config(),
             vcam_installed: is_obs_virtual_camera_installed(),
-            active_decoder: None,
+            active_decoder: lock(&self.shared.active_decoder).clone(),
         }
     }
 
@@ -227,6 +229,46 @@ impl BridgeEngine {
             adb.select_device_cancellable(serial.or(cfg.device_serial.as_deref()), cancel)?;
         cambridge_scrcpy::server::list_cameras_cancellable(&adb, &tools, &device.serial, cancel)
     }
+
+    /// Switch a USB-connected Android device's `adbd` to TCP/IP mode and connect wirelessly.
+    pub fn enable_wireless_from_usb(&self, serial: Option<&str>, port: u16) -> Result<String> {
+        let adb = AdbClient::new(find_adb(&self.config())?);
+        let usb_serial = match serial.filter(|s| !s.trim().is_empty()) {
+            Some(s) => adb.select_device(Some(s))?.serial,
+            None => {
+                let devices = adb.list_devices()?;
+                devices
+                    .iter()
+                    .find(|d| d.state.is_ready() && !d.serial.contains(':'))
+                    .map(|d| d.serial.clone())
+                    .ok_or_else(|| {
+                        CamBridgeError::DeviceUnavailable(
+                            "未找到通过 USB 连接的在线设备，请先插上 USB 数据线并允许 USB 调试"
+                                .into(),
+                        )
+                    })?
+            }
+        };
+        let addr = adb.enable_wireless_from_usb(&usb_serial, port)?;
+        self.shared
+            .logs
+            .info(format!("已开启并连接无线 ADB：{addr}"));
+        Ok(addr)
+    }
+
+    pub fn connect_wireless(&self, target: &str) -> Result<String> {
+        let adb = AdbClient::new(find_adb(&self.config())?);
+        let addr = adb.connect_wireless(target)?;
+        self.shared.logs.info(format!("已连接无线 ADB：{addr}"));
+        Ok(addr)
+    }
+
+    pub fn disconnect_wireless(&self, target: &str) -> Result<()> {
+        let adb = AdbClient::new(find_adb(&self.config())?);
+        adb.disconnect_wireless(target)?;
+        self.shared.logs.info(format!("已断开无线 ADB：{target}"));
+        Ok(())
+    }
 }
 
 impl Drop for BridgeEngine {
@@ -247,18 +289,10 @@ impl Shared {
                 .saturating_add(PREVIEW_LEASE_DURATION.as_millis() as u64);
             self.preview_lease_until_ms.store(until, Release);
             self.preview_active.store(true, Release);
-            if let Ok(slot) = self.preview_shm.try_lock()
-                && let Some(writer) = slot.as_ref()
-            {
-                writer.set_active(true);
-            }
         } else {
             self.preview_active.store(false, Release);
             self.preview_lease_until_ms.store(0, Release);
             *lock(&self.preview) = None;
-            if let Some(writer) = lock(&self.preview_shm).as_ref() {
-                writer.set_active(false);
-            }
         }
     }
 
@@ -295,12 +329,6 @@ impl Shared {
         });
         nv12_to_rgba_downscaled(frame, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, rgba)?;
         *last_preview = Some(now);
-        if let Ok(shm) = self.preview_shm.try_lock()
-            && let Some(writer) = shm.as_ref()
-            && self.preview_active.load(Acquire)
-        {
-            writer.write_rgba(rgba.width, rgba.height, &rgba.data)?;
-        }
         // Convert outside the lock. Recycle the previous unread buffer and
         // discard the result if the window was hidden mid-conversion.
         if let Ok(mut slot) = self.preview.try_lock()
@@ -313,9 +341,7 @@ impl Shared {
 
     fn clear_live_data(&self) {
         *lock(&self.preview) = None;
-        if let Some(writer) = lock(&self.preview_shm).as_ref() {
-            writer.set_active(false);
-        }
+        *lock(&self.active_decoder) = None;
         self.stats.input_fps_milli.store(0, Relaxed);
         self.stats.output_fps_milli.store(0, Relaxed);
     }
@@ -397,6 +423,7 @@ impl Shared {
             return Err(CamBridgeError::VirtualCameraConflict);
         }
         let mut session = ScrcpyCaptureSession::start_cancellable(options, self.stop.clone())?;
+        *lock(&self.active_decoder) = Some(session.decoder_name().to_string());
         let mut sink = ObsVirtualCamera::open(cfg.resolution(), cfg.fps)?;
         let source_stats = session.stats();
         let running = PipelineState::Running {
@@ -429,6 +456,7 @@ impl Shared {
         attempt: &mut u32,
         running: PipelineState,
     ) -> Result<()> {
+        *lock(&self.active_decoder) = Some(session.decoder_name().to_string());
         let target = sink.resolution();
         let mut processor = Nv12Processor::new();
         let mut output = None;

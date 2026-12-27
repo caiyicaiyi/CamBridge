@@ -4,7 +4,6 @@ pub mod cli;
 pub mod diagnostics;
 pub mod ipc;
 pub mod pipeline;
-pub mod preview_shm;
 
 pub use pipeline::BridgeEngine;
 

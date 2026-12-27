@@ -1,4 +1,4 @@
-use cambridge_core::{AppConfig, IpcCommand, Rotation};
+use cambridge_core::{AppConfig, DecoderBackend, IpcCommand, Rotation};
 use clap::{ArgGroup, Parser};
 
 #[derive(Debug, Default, Parser)]
@@ -7,7 +7,18 @@ use clap::{ArgGroup, Parser};
     version,
     about = "将安卓手机摄像头接入 OBS 虚拟摄像头"
 )]
-#[command(group(ArgGroup::new("mode").args(["start", "stop", "status", "quit", "list_devices", "list_cameras", "diagnose", "headless_run"])))]
+#[command(group(ArgGroup::new("mode").args([
+    "start",
+    "stop",
+    "status",
+    "quit",
+    "list_devices",
+    "list_cameras",
+    "diagnose",
+    "headless_run",
+    "wireless_connect",
+    "wireless_enable",
+])))]
 pub struct CliArgs {
     /// 启动摄像头
     #[arg(long)]
@@ -15,15 +26,9 @@ pub struct CliArgs {
     /// 停止摄像头，保留实例
     #[arg(long)]
     pub stop: bool,
-    /// 启动时隐藏主窗口
+    /// 启动时隐藏主窗口到系统托盘
     #[arg(long)]
     pub tray: bool,
-    /// 内部参数：仅启动按需图形界面进程
-    #[arg(long, hide = true)]
-    pub ui_window: bool,
-    /// 内部参数：启动图形界面时直接打开设置页
-    #[arg(long, hide = true)]
-    pub open_settings: bool,
     /// 列出安卓设备
     #[arg(long)]
     pub list_devices: bool,
@@ -42,6 +47,12 @@ pub struct CliArgs {
     /// 无界面运行指定秒数，0 表示运行至 Ctrl+C
     #[arg(long, value_name = "SECONDS")]
     pub headless_run: Option<u64>,
+    /// 连接无线 ADB 地址（IP 或 IP:端口）
+    #[arg(long, value_name = "IP[:PORT]")]
+    pub wireless_connect: Option<String>,
+    /// 将当前 USB 设备切换为无线 ADB（端口 5555）并连接
+    #[arg(long)]
+    pub wireless_enable: bool,
     #[arg(long)]
     pub serial: Option<String>,
     #[arg(long)]
@@ -54,9 +65,21 @@ pub struct CliArgs {
     pub fps: Option<u32>,
     #[arg(long)]
     pub bitrate: Option<u32>,
+    /// 选择 H.264 解码引擎
+    #[arg(long, value_parser = parse_decoder, value_name = "auto|mf|ffmpeg")]
+    pub decoder: Option<DecoderBackend>,
+    /// 摄像头变焦倍数（例如 0.65、1.0、2.0）
+    #[arg(long, value_name = "FACTOR")]
+    pub zoom: Option<f32>,
+    /// 推流时开启手机补光灯
+    #[arg(long)]
+    pub torch: bool,
+    /// 启用 Camera2 高速模式（60/120fps）
+    #[arg(long)]
+    pub high_speed: bool,
     #[arg(long)]
     pub mirror: bool,
-    #[arg(long, value_parser = parse_rotation, value_name="0|90|180|270")]
+    #[arg(long, value_parser = parse_rotation, value_name = "0|90|180|270")]
     pub rotate: Option<Rotation>,
 }
 
@@ -70,6 +93,15 @@ fn parse_rotation(input: &str) -> Result<Rotation, String> {
     }
 }
 
+fn parse_decoder(input: &str) -> Result<DecoderBackend, String> {
+    match input.to_ascii_lowercase().as_str() {
+        "auto" => Ok(DecoderBackend::Auto),
+        "mf" | "media-foundation" | "media_foundation" => Ok(DecoderBackend::MediaFoundation),
+        "ffmpeg" => Ok(DecoderBackend::Ffmpeg),
+        _ => Err("解码引擎必须是 auto、mf 或 ffmpeg".into()),
+    }
+}
+
 impl CliArgs {
     pub fn has_capture_overrides(&self) -> bool {
         self.serial.is_some()
@@ -78,6 +110,10 @@ impl CliArgs {
             || self.height.is_some()
             || self.fps.is_some()
             || self.bitrate.is_some()
+            || self.decoder.is_some()
+            || self.zoom.is_some()
+            || self.torch
+            || self.high_speed
             || self.mirror
             || self.rotate.is_some()
     }
@@ -106,6 +142,14 @@ impl CliArgs {
         cfg.height = self.height.unwrap_or(cfg.height);
         cfg.fps = self.fps.unwrap_or(cfg.fps);
         cfg.bitrate = self.bitrate.unwrap_or(cfg.bitrate);
+        if let Some(decoder) = self.decoder {
+            cfg.decoder_backend = decoder;
+        }
+        if let Some(zoom) = self.zoom {
+            cfg.camera_zoom = zoom;
+        }
+        cfg.camera_torch |= self.torch;
+        cfg.camera_high_speed |= self.high_speed;
         cfg.transform.mirror_horizontal |= self.mirror;
         cfg.transform.rotation = self.rotate.unwrap_or(cfg.transform.rotation);
     }
@@ -129,6 +173,8 @@ mod tests {
         assert!(!parse(&[]));
         assert!(!parse(&["--tray"]));
         assert!(parse(&["--mirror"]));
+        assert!(parse(&["--torch"]));
+        assert!(parse(&["--high-speed"]));
         for (flag, value) in [
             ("--serial", "test"),
             ("--camera-id", "0"),
@@ -136,6 +182,8 @@ mod tests {
             ("--height", "1080"),
             ("--fps", "30"),
             ("--bitrate", "16000000"),
+            ("--decoder", "auto"),
+            ("--zoom", "1.0"),
             ("--rotate", "0"),
         ] {
             assert!(parse(&[flag, value]), "{flag}");
@@ -147,19 +195,24 @@ mod tests {
         let parse = |flag: &str| CliArgs::try_parse_from(["cambridge", flag]).unwrap();
         assert!(parse("--start").start);
         assert!(parse("--tray").tray);
-        assert!(parse("--ui-window").ui_window);
-        assert!(parse("--open-settings").open_settings);
-        let ui_settings =
-            CliArgs::try_parse_from(["cambridge", "--ui-window", "--open-settings"]).unwrap();
-        assert!(ui_settings.ui_window);
-        assert!(ui_settings.open_settings);
         assert!(parse("--list-devices").list_devices);
         assert!(parse("--list-cameras").list_cameras);
         assert!(parse("--diagnose").diagnose);
+        assert!(parse("--wireless-enable").wireless_enable);
+        assert_eq!(
+            CliArgs::try_parse_from(["cambridge", "--wireless-connect", "192.168.1.50:5555"])
+                .unwrap()
+                .wireless_connect
+                .as_deref(),
+            Some("192.168.1.50:5555")
+        );
         assert_eq!(parse("--stop").remote_command(), Some(IpcCommand::Stop));
         assert_eq!(parse("--status").remote_command(), Some(IpcCommand::Status));
         assert_eq!(parse("--quit").remote_command(), Some(IpcCommand::Quit));
         assert!(CliArgs::try_parse_from(["cambridge", "--start", "--quit"]).is_err());
+        assert!(CliArgs::try_parse_from(["cambridge", "--wireless-enable", "--start"]).is_err());
+        assert!(CliArgs::try_parse_from(["cambridge", "--ui-window"]).is_err());
+        assert!(CliArgs::try_parse_from(["cambridge", "--open-settings"]).is_err());
     }
 
     #[test]
@@ -180,6 +233,12 @@ mod tests {
             "24",
             "--bitrate",
             "1000000",
+            "--decoder",
+            "mf",
+            "--zoom",
+            "2.0",
+            "--torch",
+            "--high-speed",
             "--mirror",
             "--rotate",
             "270",
@@ -194,8 +253,13 @@ mod tests {
             (cfg.width, cfg.height, cfg.fps, cfg.bitrate),
             (640, 480, 24, 1_000_000)
         );
+        assert_eq!(cfg.decoder_backend, DecoderBackend::MediaFoundation);
+        assert!((cfg.camera_zoom - 2.0).abs() < f32::EPSILON);
+        assert!(cfg.camera_torch);
+        assert!(cfg.camera_high_speed);
         assert!(cfg.transform.mirror_horizontal);
         assert_eq!(cfg.transform.rotation, Rotation::Deg270);
         assert!(CliArgs::try_parse_from(["cambridge", "--rotate", "45"]).is_err());
+        assert!(CliArgs::try_parse_from(["cambridge", "--decoder", "nvdec"]).is_err());
     }
 }
