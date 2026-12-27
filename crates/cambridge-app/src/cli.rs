@@ -14,6 +14,7 @@ use clap::{ArgGroup, Parser};
     "quit",
     "list_devices",
     "list_cameras",
+    "list_audio_devices",
     "diagnose",
     "headless_run",
     "wireless_connect",
@@ -35,6 +36,9 @@ pub struct CliArgs {
     /// 列出摄像头及支持的分辨率
     #[arg(long)]
     pub list_cameras: bool,
+    /// 列出 Windows WASAPI 音频输出设备
+    #[arg(long)]
+    pub list_audio_devices: bool,
     /// 检查配置、工具、设备和虚拟摄像头
     #[arg(long)]
     pub diagnose: bool,
@@ -77,6 +81,9 @@ pub struct CliArgs {
     /// 启用 Camera2 高速模式（60/120fps）
     #[arg(long)]
     pub high_speed: bool,
+    /// 转发手机麦克风音频到 Windows 音频输出设备
+    #[arg(long)]
+    pub audio: bool,
     #[arg(long)]
     pub mirror: bool,
     #[arg(long, value_parser = parse_rotation, value_name = "0|90|180|270")]
@@ -114,6 +121,7 @@ impl CliArgs {
             || self.zoom.is_some()
             || self.torch
             || self.high_speed
+            || self.audio
             || self.mirror
             || self.rotate.is_some()
     }
@@ -150,6 +158,7 @@ impl CliArgs {
         }
         cfg.camera_torch |= self.torch;
         cfg.camera_high_speed |= self.high_speed;
+        cfg.audio |= self.audio;
         cfg.transform.mirror_horizontal |= self.mirror;
         cfg.transform.rotation = self.rotate.unwrap_or(cfg.transform.rotation);
     }
@@ -175,6 +184,7 @@ mod tests {
         assert!(parse(&["--mirror"]));
         assert!(parse(&["--torch"]));
         assert!(parse(&["--high-speed"]));
+        assert!(parse(&["--audio"]));
         for (flag, value) in [
             ("--serial", "test"),
             ("--camera-id", "0"),
@@ -197,6 +207,7 @@ mod tests {
         assert!(parse("--tray").tray);
         assert!(parse("--list-devices").list_devices);
         assert!(parse("--list-cameras").list_cameras);
+        assert!(parse("--list-audio-devices").list_audio_devices);
         assert!(parse("--diagnose").diagnose);
         assert!(parse("--wireless-enable").wireless_enable);
         assert_eq!(
@@ -210,6 +221,7 @@ mod tests {
         assert_eq!(parse("--status").remote_command(), Some(IpcCommand::Status));
         assert_eq!(parse("--quit").remote_command(), Some(IpcCommand::Quit));
         assert!(CliArgs::try_parse_from(["cambridge", "--start", "--quit"]).is_err());
+        assert!(CliArgs::try_parse_from(["cambridge", "--list-audio-devices", "--start"]).is_err());
         assert!(CliArgs::try_parse_from(["cambridge", "--wireless-enable", "--start"]).is_err());
         assert!(CliArgs::try_parse_from(["cambridge", "--ui-window"]).is_err());
         assert!(CliArgs::try_parse_from(["cambridge", "--open-settings"]).is_err());
@@ -239,6 +251,7 @@ mod tests {
             "2.0",
             "--torch",
             "--high-speed",
+            "--audio",
             "--mirror",
             "--rotate",
             "270",
@@ -257,6 +270,7 @@ mod tests {
         assert!((cfg.camera_zoom - 2.0).abs() < f32::EPSILON);
         assert!(cfg.camera_torch);
         assert!(cfg.camera_high_speed);
+        assert!(cfg.audio);
         assert!(cfg.transform.mirror_horizontal);
         assert_eq!(cfg.transform.rotation, Rotation::Deg270);
         assert!(CliArgs::try_parse_from(["cambridge", "--rotate", "45"]).is_err());

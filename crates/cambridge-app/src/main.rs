@@ -69,6 +69,7 @@ fn run(args: CliArgs) -> Result<()> {
     let is_utility_cli = args.diagnose
         || args.list_devices
         || args.list_cameras
+        || args.list_audio_devices
         || args.wireless_connect.is_some()
         || args.wireless_enable;
     let _guard = if is_utility_cli {
@@ -126,6 +127,17 @@ fn run(args: CliArgs) -> Result<()> {
         let engine = BridgeEngine::new(cfg);
         let addr = engine.enable_wireless_from_usb(args.serial.as_deref(), 5555)?;
         println!("{addr}");
+        return Ok(());
+    }
+    if args.list_audio_devices {
+        let engine = BridgeEngine::new(cfg);
+        let devices = engine.list_audio_outputs()?;
+        if devices.is_empty() {
+            println!("未发现可用的音频输出设备");
+        }
+        for device in devices {
+            println!("{}  [{}]", device.display_label(), device.id);
+        }
         return Ok(());
     }
     if args.list_devices || args.list_cameras {

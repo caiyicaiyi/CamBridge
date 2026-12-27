@@ -369,3 +369,125 @@ fn stalled_stream_closes_sink_after_four_seconds() {
     assert_eq!(sink.writes, 1);
     assert!(sink.closed);
 }
+
+#[derive(Default)]
+struct RecordingControls {
+    torch: Mutex<Vec<bool>>,
+    zoom_in: std::sync::atomic::AtomicUsize,
+    zoom_out: std::sync::atomic::AtomicUsize,
+    gains: Mutex<Vec<f32>>,
+    mutes: Mutex<Vec<bool>>,
+}
+
+struct ControlSource {
+    frames: std::vec::IntoIter<Nv12Frame>,
+    controls: Arc<RecordingControls>,
+    fail_torch: bool,
+}
+
+impl CaptureSession for ControlSource {
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Nv12Frame>> {
+        let next = self.frames.next();
+        if next.is_none() {
+            thread::sleep(timeout);
+        }
+        Ok(next)
+    }
+    fn set_torch(&self, enabled: bool) -> Result<()> {
+        lock(&self.controls.torch).push(enabled);
+        if self.fail_torch {
+            return Err(CamBridgeError::Protocol("torch unsupported".into()));
+        }
+        Ok(())
+    }
+    fn zoom_in(&self) -> Result<()> {
+        self.controls.zoom_in.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    fn zoom_out(&self) -> Result<()> {
+        self.controls.zoom_out.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    fn set_audio_gain(&self, gain: f32) {
+        lock(&self.controls.gains).push(gain);
+    }
+    fn set_audio_muted(&self, muted: bool) {
+        lock(&self.controls.mutes).push(muted);
+    }
+    fn stop(&mut self) {}
+}
+
+struct StopAfterFirstWriteSink<'a> {
+    engine: &'a BridgeEngine,
+    closed: bool,
+}
+
+impl VirtualCameraSink for StopAfterFirstWriteSink<'_> {
+    fn resolution(&self) -> Resolution {
+        Resolution::new(16, 16)
+    }
+    fn fps(&self) -> u32 {
+        30
+    }
+    fn write_nv12(&mut self, _frame: &Nv12Frame) -> Result<()> {
+        self.engine.shared.stop.store(true, Release);
+        Ok(())
+    }
+    fn close(&mut self) {
+        self.closed = true;
+    }
+}
+
+#[test]
+fn pump_drains_live_controls_and_clamps_gain_without_aborting_on_error() {
+    let engine = BridgeEngine::new(AppConfig::default());
+    let controls = Arc::new(RecordingControls::default());
+    let frame = Nv12Frame::new_zeroed(16, 16, 0, 0).unwrap();
+    let mut source = ControlSource {
+        frames: vec![frame].into_iter(),
+        controls: controls.clone(),
+        fail_torch: true,
+    };
+    let mut sink = StopAfterFirstWriteSink {
+        engine: &engine,
+        closed: false,
+    };
+
+    engine.set_torch_live(true);
+    engine.zoom_in_live();
+    engine.zoom_out_live();
+    engine.set_audio_gain_live(3.5);
+    engine.set_audio_gain_live(-0.2);
+    engine.set_audio_gain_live(f32::NAN);
+    engine.set_audio_muted_live(true);
+
+    let cfg = engine.config();
+    assert!(cfg.camera_torch);
+    assert!((cfg.audio_gain - 1.0).abs() < f32::EPSILON);
+    assert!(cfg.audio_muted);
+
+    engine
+        .shared
+        .pump(
+            &mut source,
+            &PipelineStats::default(),
+            &mut sink,
+            &mut 0,
+            running(),
+        )
+        .unwrap();
+
+    assert!(sink.closed);
+    assert_eq!(*lock(&controls.torch), vec![true]);
+    assert_eq!(controls.zoom_in.load(Relaxed), 1);
+    assert_eq!(controls.zoom_out.load(Relaxed), 1);
+    assert_eq!(*lock(&controls.gains), vec![2.0, 0.0, 1.0]);
+    assert_eq!(*lock(&controls.mutes), vec![true]);
+    assert!(
+        engine
+            .logs()
+            .snapshot()
+            .iter()
+            .any(|e| e.message.contains("切换补光灯失败"))
+    );
+}

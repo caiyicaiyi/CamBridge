@@ -5,7 +5,7 @@ use windows_sys::Win32::Foundation::RECT;
 use super::win32_helpers::scale;
 
 pub const CLIENT_W: i32 = 920;
-pub const CLIENT_H: i32 = 620;
+pub const CLIENT_H: i32 = 684;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectI {
@@ -75,11 +75,28 @@ pub const ID_LBL_ROTATE: u16 = 242;
 pub const ID_COMBO_ROTATE: u16 = 243;
 pub const ID_LBL_SCALE_MODE: u16 = 244;
 pub const ID_COMBO_SCALE_MODE: u16 = 245;
+pub const ID_BTN_ZOOM_OUT: u16 = 246;
+pub const ID_BTN_ZOOM_IN: u16 = 247;
+pub const ID_LBL_EXPOSURE: u16 = 248;
+pub const ID_COMBO_EXPOSURE: u16 = 249;
+pub const ID_LBL_CONTRAST: u16 = 260;
+pub const ID_COMBO_CONTRAST: u16 = 261;
 
 pub const ID_LBL_PREVIEW_HDR: u16 = 250;
 pub const ID_CHK_PREVIEW: u16 = 251;
 pub const ID_PREVIEW_CANVAS: u16 = 252;
 pub const ID_LBL_PREVIEW_HINT: u16 = 253;
+
+// Tab 0 — Phone Microphone (WASAPI) Card
+pub const ID_LBL_AUDIO_HDR: u16 = 270;
+pub const ID_LBL_AUDIO_HINT: u16 = 271;
+pub const ID_CHK_AUDIO: u16 = 272;
+pub const ID_LBL_AUDIO_OUT: u16 = 273;
+pub const ID_COMBO_AUDIO_OUT: u16 = 274;
+pub const ID_BTN_REFRESH_AUDIO: u16 = 275;
+pub const ID_LBL_AUDIO_GAIN: u16 = 276;
+pub const ID_COMBO_AUDIO_GAIN: u16 = 277;
+pub const ID_CHK_AUDIO_MUTED: u16 = 278;
 
 // Tab 1 — 诊断与日志
 pub const ID_BTN_RUN_DIAG: u16 = 300;
@@ -117,8 +134,9 @@ pub const STATUS_BAR: RectI = RectI::new(16, CLIENT_H - 26, CLIENT_W - 32, 20);
 // Tab 0 cards
 pub const CARD_STATUS: RectI = RectI::new(12, 46, CLIENT_W - 24, 72);
 pub const CARD_DEVICE: RectI = RectI::new(12, 128, CLIENT_W - 24, 92);
-pub const CARD_CAMERA: RectI = RectI::new(12, 230, 488, 352);
-pub const CARD_PREVIEW: RectI = RectI::new(512, 230, 396, 352);
+pub const CARD_CAMERA: RectI = RectI::new(12, 230, 488, 316);
+pub const CARD_PREVIEW: RectI = RectI::new(512, 230, 396, 316);
+pub const CARD_AUDIO: RectI = RectI::new(12, 556, CLIENT_W - 24, 92);
 
 // Tab 1 card
 pub const CARD_LOGS: RectI = RectI::new(12, 46, CLIENT_W - 24, CLIENT_H - 84);
@@ -129,7 +147,13 @@ pub const CARD_SETTINGS: RectI = RectI::new(12, 46, CLIENT_W - 24, CLIENT_H - 84
 /// Cards painted on the main window background for each tab.
 pub fn cards_for_tab(tab: usize) -> &'static [RectI] {
     match tab {
-        0 => &[CARD_STATUS, CARD_DEVICE, CARD_CAMERA, CARD_PREVIEW],
+        0 => &[
+            CARD_STATUS,
+            CARD_DEVICE,
+            CARD_CAMERA,
+            CARD_PREVIEW,
+            CARD_AUDIO,
+        ],
         1 => &[CARD_LOGS],
         2 => &[CARD_SETTINGS],
         _ => &[],
@@ -179,6 +203,10 @@ mod tests {
         assert_eq!(tab_of_control(ID_TAB), None);
         assert_eq!(tab_of_control(ID_STATUS_BAR), None);
         assert_eq!(tab_of_control(ID_BTN_START_STOP), Some(0));
+        assert_eq!(tab_of_control(ID_BTN_ZOOM_IN), Some(0));
+        assert_eq!(tab_of_control(ID_COMBO_EXPOSURE), Some(0));
+        assert_eq!(tab_of_control(ID_CHK_AUDIO), Some(0));
+        assert_eq!(tab_of_control(ID_COMBO_AUDIO_OUT), Some(0));
         assert_eq!(tab_of_control(ID_EDIT_LOGS), Some(1));
         assert_eq!(tab_of_control(ID_BTN_SAVE_SETTINGS), Some(2));
         assert!(is_canvas_control(ID_STATUS_BAR));
