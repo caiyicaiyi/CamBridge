@@ -1,1 +1,14 @@
 //! Headless ADB + scrcpy v5.2 camera capture client and low-latency H.264 -> NV12 decoder.
+
+pub mod adb;
+pub mod capture;
+pub mod decoder;
+pub mod protocol;
+pub mod server;
+pub mod tools;
+
+pub use adb::{AdbClient, AdbTunnel};
+pub use capture::{CaptureOptions, ScrcpyCaptureSession};
+pub use decoder::FfmpegPipeDecoder;
+pub use server::{ScrcpyServerProcess, list_cameras};
+pub use tools::{ToolPaths, discover_tools, find_adb, find_ffmpeg, find_scrcpy_server};
