@@ -86,3 +86,20 @@ impl CameraInfo {
         format!("摄像头 {} ({}{})", self.id, self.facing, size_part)
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+impl AudioOutputDevice {
+    pub fn display_label(&self) -> String {
+        if self.is_default {
+            format!("{}（默认）", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}

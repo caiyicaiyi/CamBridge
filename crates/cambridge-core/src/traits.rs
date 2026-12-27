@@ -24,5 +24,16 @@ pub trait CaptureSession: Send {
     fn decoder_name(&self) -> &'static str {
         "unknown"
     }
+    fn set_torch(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn zoom_in(&self) -> Result<()> {
+        Ok(())
+    }
+    fn zoom_out(&self) -> Result<()> {
+        Ok(())
+    }
+    fn set_audio_gain(&self, _gain: f32) {}
+    fn set_audio_muted(&self, _muted: bool) {}
     fn stop(&mut self);
 }

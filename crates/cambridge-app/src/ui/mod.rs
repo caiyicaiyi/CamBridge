@@ -1195,6 +1195,7 @@ impl AppState {
                 .map_or(Rotation::Deg0, rotation_from_index),
             scale_mode: combo_selected_index(self.controls.combo_scale_mode)
                 .map_or(ScaleMode::Fit, scale_mode_from_index),
+            ..self.engine.config().transform
         }
     }
 

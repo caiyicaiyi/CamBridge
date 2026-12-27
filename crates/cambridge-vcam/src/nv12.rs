@@ -94,9 +94,15 @@ impl Nv12Processor {
         dst.height = target.height;
         dst.sequence = src.sequence;
         dst.timestamp_ns = src.timestamp_ns;
+        if source == target && transform.is_identity() {
+            dst.data.copy_from_slice(&src.data);
+            return Ok(());
+        }
         if source == target && !transform.mirror_horizontal && transform.rotation == Rotation::Deg0
         {
             dst.data.copy_from_slice(&src.data);
+            let (y, _) = dst.planes_mut();
+            apply_luma_tone(y, transform.exposure_ev, transform.contrast);
             return Ok(());
         }
 
@@ -134,6 +140,9 @@ impl Nv12Processor {
             (source.width as usize / 2, target.width as usize / 2),
             transform,
         );
+        if transform.has_tone_adjustment() {
+            apply_luma_tone(y, transform.exposure_ev, transform.contrast);
+        }
         Ok(())
     }
 
@@ -190,6 +199,24 @@ impl Nv12Processor {
 fn sample(i: usize, from: usize, to: usize) -> usize {
     // Both dimensions are u32 and i < to, so this fits usize on Windows x64.
     (i * from + from / 2) / to
+}
+
+/// Apply real-time software exposure (EV) and contrast adjustment to limited-range NV12 Y-plane via 256B LUT.
+pub fn apply_luma_tone(y_plane: &mut [u8], exposure_ev: f32, contrast: f32) {
+    let ev = exposure_ev.clamp(-2.0, 2.0);
+    let ct = contrast.clamp(0.5, 2.0);
+    let gain = 2.0f32.powf(ev * 0.5);
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        // Normalize limited-range luma [16, 235] -> [0.0, 1.0], apply exposure gain & contrast around midpoint.
+        let norm = ((i as f32) - 16.0) / 219.0;
+        let exposed = (norm.max(0.0) * gain).clamp(0.0, 1.5);
+        let contrasted = ((exposed - 0.5) * ct + 0.5).clamp(0.0, 1.0);
+        *slot = (16.0 + contrasted * 219.0).round().clamp(16.0, 235.0) as u8;
+    }
+    for px in y_plane.iter_mut() {
+        *px = lut[*px as usize];
+    }
 }
 
 #[inline]

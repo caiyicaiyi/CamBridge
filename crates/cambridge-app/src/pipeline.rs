@@ -12,7 +12,7 @@ use std::{
 
 use cambridge_core::{
     AndroidDevice, AppConfig, AppStatus, CamBridgeError, CameraInfo, CaptureSession, LogBuffer,
-    Nv12Frame, PipelineState, PipelineStats, PipelineStatsSnapshot, Result, RgbaFrame, Rotation,
+    Nv12Frame, PipelineState, PipelineStats, PipelineStatsSnapshot, Result, RgbaFrame,
     TransformConfig, VirtualCameraSink,
 };
 use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb};
@@ -492,8 +492,7 @@ impl Shared {
                 let result = (|| -> Result<()> {
                     let published = if frame.width == target.width
                         && frame.height == target.height
-                        && !transform.mirror_horizontal
-                        && transform.rotation == Rotation::Deg0
+                        && transform.is_identity()
                     {
                         &frame
                     } else {

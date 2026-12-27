@@ -59,7 +59,7 @@ pub enum ScaleMode {
     Stretch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TransformConfig {
     #[serde(default)]
     pub mirror_horizontal: bool,
@@ -67,6 +67,38 @@ pub struct TransformConfig {
     pub rotation: Rotation,
     #[serde(default)]
     pub scale_mode: ScaleMode,
+    /// Real-time software exposure offset in EV (-2.0..=+2.0, applied via Y-plane LUT).
+    #[serde(default)]
+    pub exposure_ev: f32,
+    /// Real-time software contrast multiplier (0.5..=2.0, default 1.0, applied via Y-plane LUT).
+    #[serde(default = "default_contrast")]
+    pub contrast: f32,
+}
+
+fn default_contrast() -> f32 {
+    1.0
+}
+
+impl Default for TransformConfig {
+    fn default() -> Self {
+        Self {
+            mirror_horizontal: false,
+            rotation: Rotation::Deg0,
+            scale_mode: ScaleMode::Fit,
+            exposure_ev: 0.0,
+            contrast: default_contrast(),
+        }
+    }
+}
+
+impl TransformConfig {
+    pub fn has_tone_adjustment(&self) -> bool {
+        self.exposure_ev.abs() > 0.01 || (self.contrast - 1.0).abs() > 0.01
+    }
+
+    pub fn is_identity(&self) -> bool {
+        !self.mirror_horizontal && self.rotation == Rotation::Deg0 && !self.has_tone_adjustment()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +121,15 @@ pub struct AppConfig {
     pub codec: String,
     #[serde(default)]
     pub audio: bool,
+    /// Optional Windows WASAPI audio output endpoint ID (None = system default output).
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
+    /// Phone microphone output gain multiplier (0.0..=2.0, default 1.0).
+    #[serde(default = "default_audio_gain")]
+    pub audio_gain: f32,
+    /// Mute forwarded phone microphone audio without restarting capture.
+    #[serde(default)]
+    pub audio_muted: bool,
     #[serde(default)]
     pub preview: bool,
     #[serde(default = "default_auto_reconnect")]
@@ -168,6 +209,10 @@ fn default_camera_zoom() -> f32 {
     1.0
 }
 
+fn default_audio_gain() -> f32 {
+    1.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -179,6 +224,9 @@ impl Default for AppConfig {
             bitrate: default_bitrate(),
             codec: default_codec(),
             audio: false,
+            audio_output_device: None,
+            audio_gain: default_audio_gain(),
+            audio_muted: false,
             preview: false,
             auto_reconnect: default_auto_reconnect(),
             auto_start_on_launch: default_auto_start_on_launch(),
@@ -235,10 +283,25 @@ impl AppConfig {
                 self.codec
             )));
         }
-        if self.audio {
-            return Err(CamBridgeError::InvalidConfig(
-                "audio capture is not supported in v0.1".to_string(),
-            ));
+        if !self.audio_gain.is_finite() || !(0.0..=2.0).contains(&self.audio_gain) {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "audio_gain {} out of supported range 0.0..=2.0",
+                self.audio_gain
+            )));
+        }
+        if !self.transform.exposure_ev.is_finite()
+            || !(-2.0..=2.0).contains(&self.transform.exposure_ev)
+        {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "exposure_ev {} out of supported range -2.0..=2.0",
+                self.transform.exposure_ev
+            )));
+        }
+        if !self.transform.contrast.is_finite() || !(0.5..=2.0).contains(&self.transform.contrast) {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "contrast {} out of supported range 0.5..=2.0",
+                self.transform.contrast
+            )));
         }
         if self.camera_id.trim().is_empty() {
             return Err(CamBridgeError::InvalidConfig(
