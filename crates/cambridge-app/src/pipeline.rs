@@ -1,0 +1,374 @@
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Relaxed, Release},
+        },
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use cambridge_core::{
+    AndroidDevice, AppConfig, AppStatus, CamBridgeError, CameraInfo, CaptureSession, LogBuffer,
+    Nv12Frame, PipelineState, PipelineStats, PipelineStatsSnapshot, Result, RgbaFrame,
+    TransformConfig, VirtualCameraSink,
+};
+use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb};
+use cambridge_vcam::{
+    Nv12Processor, ObsVirtualCamera, is_obs_virtual_camera_installed, nv12_to_rgba,
+};
+
+use crate::diagnostics::camera_tools;
+
+const POLL: Duration = Duration::from_millis(100);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Share via Arc. Lifecycle calls are serialized, independently of status and preview reads.
+pub struct BridgeEngine {
+    shared: Arc<Shared>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct Shared {
+    config: Mutex<AppConfig>,
+    transform: Mutex<TransformConfig>,
+    state: Mutex<PipelineState>,
+    stats: Arc<PipelineStats>,
+    logs: LogBuffer,
+    preview: Mutex<Option<RgbaFrame>>,
+    preview_active: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl BridgeEngine {
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                transform: Mutex::new(config.transform),
+                config: Mutex::new(config),
+                state: Mutex::default(),
+                stats: Arc::default(),
+                logs: LogBuffer::new(256),
+                preview: Mutex::default(),
+                preview_active: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+            }),
+            worker: Mutex::default(),
+        }
+    }
+
+    pub fn start(&self) -> Result<()> {
+        let mut worker = lock(&self.worker);
+        if worker.as_ref().is_some_and(|w| !w.is_finished()) && self.state().is_active() {
+            return Ok(());
+        }
+        self.launch(&mut worker)
+    }
+
+    fn launch(&self, worker: &mut Option<JoinHandle<()>>) -> Result<()> {
+        self.join(worker);
+        self.config().validate()?;
+        let shared = self.shared.clone();
+        shared.stop.store(false, Release);
+        shared.stats.reset();
+        shared.stats.reconnect_count.store(0, Relaxed);
+        shared.stats.current_width.store(0, Relaxed);
+        shared.stats.current_height.store(0, Relaxed);
+        *lock(&shared.state) = PipelineState::Starting;
+        let result = thread::Builder::new()
+            .name("cambridge-video".into())
+            .spawn(move || {
+                if std::panic::catch_unwind(|| shared.run()).is_err() {
+                    shared.clear_live_data();
+                    shared.fail("视频线程异常退出，请重新连接".into());
+                }
+            });
+        match result {
+            Ok(handle) => {
+                *worker = Some(handle);
+                Ok(())
+            }
+            Err(e) => {
+                self.shared.fail(e.to_string());
+                Err(e.into())
+            }
+        }
+    }
+
+    fn join(&self, worker: &mut Option<JoinHandle<()>>) {
+        if let Some(handle) = worker.take() {
+            self.shared.stop.store(true, Release);
+            handle.thread().unpark();
+            if handle.join().is_err() {
+                self.shared.logs.error("视频线程异常退出");
+            }
+            self.shared.clear_live_data();
+            *lock(&self.shared.state) = PipelineState::Stopped;
+            self.shared.logs.info("视频桥接已停止");
+        }
+    }
+
+    pub fn stop(&self) {
+        self.join(&mut lock(&self.worker));
+    }
+
+    pub fn reconnect(&self) -> Result<()> {
+        self.launch(&mut lock(&self.worker))
+    }
+
+    pub fn config(&self) -> AppConfig {
+        lock(&self.shared.config).clone()
+    }
+
+    /// Capture settings apply on the next connection. Transforms apply immediately.
+    pub fn set_config(&self, cfg: AppConfig) -> Result<()> {
+        cfg.validate()?;
+        let mut current = lock(&self.shared.config);
+        *lock(&self.shared.transform) = cfg.transform;
+        if !cfg.preview {
+            self.shared.enable_preview(false);
+        }
+        *current = cfg;
+        Ok(())
+    }
+
+    pub fn update_transform(&self, transform: TransformConfig) {
+        let mut cfg = lock(&self.shared.config);
+        cfg.transform = transform;
+        *lock(&self.shared.transform) = transform;
+    }
+
+    /// Pass false whenever the window is hidden or minimized. The config toggle also gates preview.
+    pub fn set_preview_active(&self, active: bool) {
+        let cfg = lock(&self.shared.config);
+        self.shared.enable_preview(active && cfg.preview);
+    }
+
+    pub fn take_preview_frame(&self) -> Option<RgbaFrame> {
+        lock(&self.shared.preview).take()
+    }
+
+    pub fn state(&self) -> PipelineState {
+        lock(&self.shared.state).clone()
+    }
+
+    pub fn stats(&self) -> PipelineStatsSnapshot {
+        self.shared.stats.snapshot()
+    }
+
+    pub fn status(&self) -> AppStatus {
+        AppStatus {
+            state: self.state(),
+            stats: self.stats(),
+            config: self.config(),
+            vcam_installed: is_obs_virtual_camera_installed(),
+        }
+    }
+
+    pub fn logs(&self) -> LogBuffer {
+        self.shared.logs.clone()
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<AndroidDevice>> {
+        AdbClient::new(find_adb(&self.config())?).list_devices()
+    }
+
+    pub fn list_cameras(&self, serial: Option<&str>) -> Result<Vec<CameraInfo>> {
+        let cfg = self.config();
+        let tools = camera_tools(&cfg)?;
+        let adb = AdbClient::new(&tools.adb);
+        let device = adb.select_device(serial.or(cfg.device_serial.as_deref()))?;
+        cambridge_scrcpy::list_cameras(&adb, &tools, &device.serial)
+    }
+}
+
+impl Drop for BridgeEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Shared {
+    fn enable_preview(&self, active: bool) {
+        self.preview_active.store(active, Release);
+        if !active {
+            *lock(&self.preview) = None;
+        }
+    }
+
+    fn publish_preview(&self, frame: &Nv12Frame, scratch: &mut Option<RgbaFrame>) -> Result<()> {
+        if !self.preview_active.load(Acquire) {
+            return Ok(());
+        }
+        let rgba = scratch.get_or_insert_with(|| RgbaFrame {
+            width: 0,
+            height: 0,
+            sequence: 0,
+            data: Vec::new(),
+        });
+        nv12_to_rgba(frame, rgba)?;
+        // Convert outside the lock. Recycle the previous unread buffer and
+        // discard the result if the window was hidden mid-conversion.
+        if let Ok(mut slot) = self.preview.try_lock()
+            && self.preview_active.load(Acquire)
+        {
+            std::mem::swap(&mut *slot, scratch);
+        }
+        Ok(())
+    }
+
+    fn clear_live_data(&self) {
+        *lock(&self.preview) = None;
+        self.stats.input_fps_milli.store(0, Relaxed);
+        self.stats.output_fps_milli.store(0, Relaxed);
+    }
+
+    fn fail(&self, message: String) {
+        self.logs.error(&message);
+        *lock(&self.state) = PipelineState::Error { message };
+    }
+
+    fn run(&self) {
+        let mut attempt = 0u32;
+        while !self.stop.load(Acquire) {
+            let cfg = lock(&self.config).clone();
+            self.logs.info("正在连接手机摄像头…");
+            let result = self.stream(&cfg, &mut attempt);
+            self.clear_live_data();
+            let Err(error) = result else { break };
+            if self.stop.load(Acquire) {
+                break;
+            }
+            let reason = match &error {
+                CamBridgeError::VirtualCameraConflict => {
+                    "OBS 虚拟摄像头正被占用，请先停止 OBS 或其他程序的虚拟摄像头输出".into()
+                }
+                CamBridgeError::DeviceUnauthorized(_) => "请在手机上允许 USB 调试".into(),
+                CamBridgeError::DeviceUnavailable(detail) => {
+                    format!("设备断开或离线，请检查 USB 连接（{detail}）")
+                }
+                _ => error.to_string(),
+            };
+            if !lock(&self.config).auto_reconnect
+                || matches!(
+                    error,
+                    CamBridgeError::InvalidConfig(_)
+                        | CamBridgeError::ToolNotFound { .. }
+                        | CamBridgeError::VirtualCameraNotInstalled(_)
+                )
+            {
+                self.fail(reason);
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+            self.stats.reconnect_count.fetch_add(1, Relaxed);
+            let delay = match attempt {
+                1..=3 => attempt,
+                _ => 5,
+            };
+            let message = format!("{reason}，{delay} 秒后重连");
+            if matches!(error, CamBridgeError::VirtualCameraConflict) {
+                self.logs.error(message);
+            } else {
+                self.logs.warn(message);
+            }
+            *lock(&self.state) = PipelineState::Reconnecting { attempt, reason };
+            let deadline = Instant::now() + Duration::from_secs(delay.into());
+            while !self.stop.load(Acquire) && Instant::now() < deadline {
+                thread::park_timeout(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            }
+        }
+    }
+
+    fn stream(&self, cfg: &AppConfig, attempt: &mut u32) -> Result<()> {
+        let mut options = CaptureOptions::from_config(cfg)?;
+        let device =
+            AdbClient::new(&options.tool_paths.adb).select_device(options.serial.as_deref())?;
+        options.serial = Some(device.serial.clone());
+        if self.stop.load(Acquire) {
+            return Ok(());
+        }
+        let mut sink = ObsVirtualCamera::open(cfg.resolution(), cfg.fps)?;
+        let mut session = ScrcpyCaptureSession::start(options)?;
+        let source_stats = session.stats();
+        let running = PipelineState::Running {
+            device_label: device.display_label(),
+            camera_id: cfg.camera_id.clone(),
+            resolution: cfg.resolution(),
+        };
+        self.logs.info(running.zh_label());
+        *lock(&self.state) = running;
+        self.pump(&mut session, &source_stats, &mut sink, attempt)
+    }
+
+    fn pump(
+        &self,
+        session: &mut impl CaptureSession,
+        source: &PipelineStats,
+        sink: &mut impl VirtualCameraSink,
+        attempt: &mut u32,
+    ) -> Result<()> {
+        let target = sink.resolution();
+        let mut processor = Nv12Processor::new();
+        let mut output = Nv12Frame::new_zeroed(target.width, target.height, 0, 0)?;
+        let mut preview = None;
+        let stats = &self.stats;
+        // Decoder counters restart for each USB connection. Keep the run totals monotonic.
+        let base = stats.snapshot();
+        let mut last_sample = Instant::now();
+        let mut decoded = 0;
+        let mut written = base.frames_written;
+        let mut last_frame = Instant::now();
+        while !self.stop.load(Acquire) {
+            let next = session.next_frame(POLL);
+            let input = source.snapshot();
+            stats
+                .packets_received
+                .store(base.packets_received + input.packets_received, Relaxed);
+            stats
+                .frames_decoded
+                .store(base.frames_decoded + input.frames_decoded, Relaxed);
+            stats
+                .frames_dropped
+                .store(base.frames_dropped + input.frames_dropped, Relaxed);
+            if let Some(frame) = next? {
+                last_frame = Instant::now();
+                let transform = *lock(&self.transform);
+                processor.process(&frame, target, transform, &mut output)?;
+                sink.write_nv12(&output)?;
+                // Local dequeue-to-publish time. The decoder's private clock has a different origin.
+                stats
+                    .last_latency_us
+                    .store(last_frame.elapsed().as_micros() as u64, Relaxed);
+                stats.current_width.store(target.width.into(), Relaxed);
+                stats.current_height.store(target.height.into(), Relaxed);
+                stats.frames_written.fetch_add(1, Relaxed);
+                *attempt = 0;
+                self.publish_preview(&output, &mut preview)?;
+            } else if last_frame.elapsed() >= Duration::from_secs(10) {
+                return Err(CamBridgeError::Decoder("连续 10 秒未收到视频帧".into()));
+            }
+            let elapsed = last_sample.elapsed();
+            if elapsed >= Duration::from_millis(500) {
+                let total = stats.frames_written.load(Relaxed);
+                let rate = |n: u64| (n as f64 * 1000.0 / elapsed.as_secs_f64()).round() as u64;
+                stats
+                    .input_fps_milli
+                    .store(rate(input.frames_decoded - decoded), Relaxed);
+                stats.output_fps_milli.store(rate(total - written), Relaxed);
+                last_sample = Instant::now();
+                decoded = input.frames_decoded;
+                written = total;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
