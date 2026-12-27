@@ -23,7 +23,7 @@ fn select<T: PartialEq>(
 
 impl App {
     pub(super) fn stats(&self, ctx: &Context) {
-        let s = self.engine.stats();
+        let s = &self.stats;
         TopBottomPanel::bottom("metrics")
             .frame(Frame::new().fill(Color32::WHITE).inner_margin(10))
             .show(ctx, |ui| {
@@ -186,7 +186,7 @@ impl App {
                 self.cameras.clear();
             }
             if ui.add_sized([106., 28.], Button::new("刷新设备")).clicked() {
-                let _ = self.desktop.refresh.try_send(());
+                self.ipc.send(UiRequest::ListDevices);
             }
         });
         ui.horizontal(|ui| {
@@ -205,7 +205,7 @@ impl App {
                         .unwrap_or_else(|| format!("摄像头 {id} · 请刷新列表"))
                 },
             );
-            let idle = self.camera_job.is_none();
+            let idle = !self.camera_busy;
             if ui
                 .add_enabled(
                     idle,
@@ -218,13 +218,9 @@ impl App {
                 )
                 .clicked()
             {
-                let engine = self.engine.clone();
-                let id = self.selected_device();
-                let quitting = self.desktop.quitting.clone();
-                self.camera_job = Some(std::thread::spawn(move || {
-                    let result = engine.list_cameras_cancellable(id.as_deref(), Some(&quitting));
-                    (id, result)
-                }));
+                self.camera_busy = true;
+                self.ipc
+                    .send(UiRequest::ListCameras(self.selected_device()));
             }
         });
     }
@@ -288,15 +284,22 @@ impl App {
         changed!(transform.scale_mode);
         let result = cfg
             .validate()
-            .and_then(|_| next.save_to_path(&AppConfig::default_config_path()))
-            .and_then(|_| self.engine.set_config(cfg.clone()));
+            .and_then(|_| next.save_to_path(&AppConfig::default_config_path()));
         if let Err(e) = result {
             self.cfg = old;
             self.notice = Some((RED, format!("无法保存参数：{e}")));
             return;
         }
-        if old.transform != cfg.transform {
-            self.engine.update_transform(cfg.transform);
+        if old.transform != cfg.transform && !capture && old.preview == cfg.preview {
+            self.ipc
+                .send(UiRequest::Command(IpcCommand::UpdateTransform {
+                    transform: cfg.transform,
+                }));
+        } else {
+            self.ipc.send(UiRequest::Command(IpcCommand::ApplyConfig {
+                config: Box::new(cfg.clone()),
+                reconnect: false,
+            }));
         }
         self.saved = next;
         if running && capture {
@@ -308,19 +311,29 @@ impl App {
         let (rect, _) =
             ui.allocate_exact_size(ui.available_size().max(vec2(1., 1.)), Sense::hover());
         ui.painter().rect_filled(rect, 5, Color32::from_gray(27));
-        if streaming && let Some(frame) = self.engine.take_preview_frame() {
-            let image = ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.data,
-            );
-            if let Some(texture) = &mut self.texture {
-                texture.set(image, TextureOptions::LINEAR);
-            } else {
-                self.texture = Some(ui.ctx().load_texture(
-                    "preview",
-                    image,
-                    TextureOptions::LINEAR,
-                ));
+        if streaming {
+            if self.preview_reader.is_none() {
+                self.preview_reader = PreviewShmReader::open().ok();
+            }
+            if let Some(reader) = self.preview_reader.as_mut()
+                && reader.read_into(&mut self.preview_frame)
+            {
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [
+                        self.preview_frame.width as usize,
+                        self.preview_frame.height as usize,
+                    ],
+                    &self.preview_frame.data,
+                );
+                if let Some(texture) = &mut self.texture {
+                    texture.set(image, TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "preview",
+                        image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
             }
         }
         if streaming && let Some(t) = &self.texture {

@@ -18,6 +18,8 @@ use cambridge_app::{
     cli::CliArgs,
     diagnostics::{device_summary, format_diagnostics_report, run_diagnostics},
     ipc::{INSTANCE_NAME, IpcServer, SingleInstanceGuard, send_ipc_command},
+    preview_shm::PreviewShmWriter,
+    release_private_console,
 };
 use cambridge_core::{
     AppConfig, DiagnosticCheck, DiagnosticSeverity, IpcCommand, IpcResponse, PipelineState,
@@ -65,6 +67,11 @@ fn run(args: CliArgs) -> Result<()> {
     if let Some(cmd) = args.remote_command() {
         return remote(cmd);
     }
+    // On-demand GUI process: no SingleInstanceGuard, no TrayIcon, no BridgeEngine.
+    if args.ui_window {
+        release_private_console();
+        return ui::launch_ui_window(args.open_settings);
+    }
     let _guard = if args.diagnose || args.list_devices || args.list_cameras {
         None
     } else {
@@ -91,7 +98,6 @@ fn run(args: CliArgs) -> Result<()> {
         Err(e) if args.diagnose => (AppConfig::default(), Some(e)),
         Err(e) => return Err(e.into()),
     };
-    let saved = cfg.clone();
     args.apply_overrides(&mut cfg);
     if args.diagnose {
         let mut report = run_diagnostics(&cfg);
@@ -143,11 +149,18 @@ fn run(args: CliArgs) -> Result<()> {
         return Ok(());
     }
     cfg.validate()?;
+    let auto_start = args.start || cfg.auto_start_on_launch;
     let engine = Arc::new(BridgeEngine::new(cfg));
     if let Some(seconds) = args.headless_run {
         run_console(engine, true, Some(seconds))
     } else {
-        ui::launch_desktop(engine, saved, args.start, args.tray)
+        release_private_console();
+        if let Ok(writer) = PreviewShmWriter::create() {
+            engine.attach_preview_shm(writer);
+        } else {
+            engine.logs().warn("无法创建预览共享内存，实时预览将不可用");
+        }
+        tray::run_daemon(engine, auto_start, !args.tray)
     }
 }
 

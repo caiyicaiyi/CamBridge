@@ -2,7 +2,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{
-            AtomicBool,
+            AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -18,14 +18,19 @@ use cambridge_core::{
 use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb};
 use cambridge_vcam::{
     Nv12Processor, ObsVirtualCamera, is_obs_virtual_camera_installed, is_virtual_camera_busy,
-    nv12_to_rgba,
+    nv12_to_rgba_downscaled,
 };
 
-use crate::diagnostics::camera_tools;
+use crate::{
+    diagnostics::camera_tools,
+    preview_shm::{MAX_PREVIEW_HEIGHT, MAX_PREVIEW_WIDTH, PreviewShmWriter},
+};
 
 const POLL: Duration = Duration::from_millis(100);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
+const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(66);
+const PREVIEW_LEASE_DURATION: Duration = Duration::from_secs(3);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -44,7 +49,10 @@ struct Shared {
     stats: Arc<PipelineStats>,
     logs: LogBuffer,
     preview: Mutex<Option<RgbaFrame>>,
+    preview_shm: Mutex<Option<PreviewShmWriter>>,
     preview_active: AtomicBool,
+    preview_epoch: Instant,
+    preview_lease_until_ms: AtomicU64,
     stop: Arc<AtomicBool>,
 }
 
@@ -58,11 +66,19 @@ impl BridgeEngine {
                 stats: Arc::default(),
                 logs: LogBuffer::new(256),
                 preview: Mutex::default(),
+                preview_shm: Mutex::default(),
                 preview_active: AtomicBool::new(false),
+                preview_epoch: Instant::now(),
+                preview_lease_until_ms: AtomicU64::new(0),
                 stop: Arc::default(),
             }),
             worker: Mutex::default(),
         }
+    }
+
+    pub fn attach_preview_shm(&self, writer: PreviewShmWriter) {
+        writer.set_active(self.shared.preview_active.load(Acquire));
+        *lock(&self.shared.preview_shm) = Some(writer);
     }
 
     pub fn start(&self) -> Result<()> {
@@ -219,15 +235,55 @@ impl Drop for BridgeEngine {
 }
 
 impl Shared {
+    fn now_ms(&self) -> u64 {
+        self.preview_epoch.elapsed().as_millis() as u64
+    }
+
     fn enable_preview(&self, active: bool) {
-        self.preview_active.store(active, Release);
-        if !active {
+        if active {
+            let until = self
+                .now_ms()
+                .saturating_add(PREVIEW_LEASE_DURATION.as_millis() as u64);
+            self.preview_lease_until_ms.store(until, Release);
+            self.preview_active.store(true, Release);
+            if let Ok(slot) = self.preview_shm.try_lock()
+                && let Some(writer) = slot.as_ref()
+            {
+                writer.set_active(true);
+            }
+        } else {
+            self.preview_active.store(false, Release);
+            self.preview_lease_until_ms.store(0, Release);
             *lock(&self.preview) = None;
+            if let Some(writer) = lock(&self.preview_shm).as_ref() {
+                writer.set_active(false);
+            }
         }
     }
 
-    fn publish_preview(&self, frame: &Nv12Frame, scratch: &mut Option<RgbaFrame>) -> Result<()> {
+    fn preview_enabled_now(&self) -> bool {
         if !self.preview_active.load(Acquire) {
+            return false;
+        }
+        let until = self.preview_lease_until_ms.load(Acquire);
+        if self.now_ms() >= until {
+            self.enable_preview(false);
+            return false;
+        }
+        true
+    }
+
+    fn publish_preview(
+        &self,
+        frame: &Nv12Frame,
+        scratch: &mut Option<RgbaFrame>,
+        last_preview: &mut Option<Instant>,
+    ) -> Result<()> {
+        if !self.preview_enabled_now() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if last_preview.is_some_and(|prev| now.duration_since(prev) < PREVIEW_MIN_INTERVAL) {
             return Ok(());
         }
         let rgba = scratch.get_or_insert_with(|| RgbaFrame {
@@ -236,7 +292,14 @@ impl Shared {
             sequence: 0,
             data: Vec::new(),
         });
-        nv12_to_rgba(frame, rgba)?;
+        nv12_to_rgba_downscaled(frame, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT, rgba)?;
+        *last_preview = Some(now);
+        if let Ok(shm) = self.preview_shm.try_lock()
+            && let Some(writer) = shm.as_ref()
+            && self.preview_active.load(Acquire)
+        {
+            writer.write_rgba(rgba.width, rgba.height, &rgba.data)?;
+        }
         // Convert outside the lock. Recycle the previous unread buffer and
         // discard the result if the window was hidden mid-conversion.
         if let Ok(mut slot) = self.preview.try_lock()
@@ -249,6 +312,9 @@ impl Shared {
 
     fn clear_live_data(&self) {
         *lock(&self.preview) = None;
+        if let Some(writer) = lock(&self.preview_shm).as_ref() {
+            writer.set_active(false);
+        }
         self.stats.input_fps_milli.store(0, Relaxed);
         self.stats.output_fps_milli.store(0, Relaxed);
     }
@@ -368,6 +434,7 @@ impl Shared {
         let mut pending = Some(running);
         let mut timeout = FIRST_FRAME_TIMEOUT;
         let mut preview = None;
+        let mut last_preview = None;
         let stats = &self.stats;
         // Decoder counters restart for each USB connection. Keep the run totals monotonic.
         let base = stats.snapshot();
@@ -393,37 +460,44 @@ impl Shared {
             if let Some(frame) = next? {
                 last_frame = Instant::now();
                 let transform = *lock(&self.transform);
-                let published = if frame.width == target.width
-                    && frame.height == target.height
-                    && !transform.mirror_horizontal
-                    && transform.rotation == Rotation::Deg0
-                {
-                    &frame
-                } else {
-                    let dst = match &mut output {
-                        Some(dst) => dst,
-                        None => {
-                            output.insert(Nv12Frame::new_zeroed(target.width, target.height, 0, 0)?)
-                        }
+                let result = (|| -> Result<()> {
+                    let published = if frame.width == target.width
+                        && frame.height == target.height
+                        && !transform.mirror_horizontal
+                        && transform.rotation == Rotation::Deg0
+                    {
+                        &frame
+                    } else {
+                        let dst = match &mut output {
+                            Some(dst) => dst,
+                            None => output.insert(Nv12Frame::new_zeroed(
+                                target.width,
+                                target.height,
+                                0,
+                                0,
+                            )?),
+                        };
+                        processor.process(&frame, target, transform, dst)?;
+                        dst
                     };
-                    processor.process(&frame, target, transform, dst)?;
-                    dst
-                };
-                sink.write_nv12(published)?;
-                // Local dequeue-to-publish time. The decoder's private clock has a different origin.
-                stats
-                    .last_latency_us
-                    .store(last_frame.elapsed().as_micros() as u64, Relaxed);
-                stats.current_width.store(target.width.into(), Relaxed);
-                stats.current_height.store(target.height.into(), Relaxed);
-                stats.frames_written.fetch_add(1, Relaxed);
-                if let Some(running) = pending.take() {
-                    timeout = STALL_TIMEOUT;
-                    self.logs.info(running.zh_label());
-                    *lock(&self.state) = running;
-                }
-                *attempt = 0;
-                self.publish_preview(published, &mut preview)?;
+                    sink.write_nv12(published)?;
+                    // Local dequeue-to-publish time. The decoder's private clock has a different origin.
+                    stats
+                        .last_latency_us
+                        .store(last_frame.elapsed().as_micros() as u64, Relaxed);
+                    stats.current_width.store(target.width.into(), Relaxed);
+                    stats.current_height.store(target.height.into(), Relaxed);
+                    stats.frames_written.fetch_add(1, Relaxed);
+                    if let Some(running) = pending.take() {
+                        timeout = STALL_TIMEOUT;
+                        self.logs.info(running.zh_label());
+                        *lock(&self.state) = running;
+                    }
+                    *attempt = 0;
+                    self.publish_preview(published, &mut preview, &mut last_preview)
+                })();
+                session.recycle_frame(frame);
+                result?;
             } else if last_frame.elapsed() >= timeout {
                 return Err(CamBridgeError::Decoder(format!(
                     "连续 {} 秒未收到视频帧",

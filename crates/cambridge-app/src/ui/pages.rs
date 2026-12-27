@@ -1,12 +1,12 @@
 use super::*;
-use cambridge_app::{autostart, diagnostics::run_diagnostics_cancellable};
+use cambridge_app::autostart;
 use cambridge_core::{DiagnosticSeverity, LogLevel};
 use std::path::PathBuf;
 
 impl App {
     pub(super) fn diagnostics(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
-            let idle = self.diagnostic_job.is_none();
+            let idle = !self.diagnostic_busy;
             if ui
                 .add_enabled(
                     idle,
@@ -18,11 +18,8 @@ impl App {
                 )
                 .clicked()
             {
-                let cfg = self.cfg.clone();
-                let quitting = self.desktop.quitting.clone();
-                self.diagnostic_job = Some(std::thread::spawn(move || {
-                    run_diagnostics_cancellable(&cfg, Some(&quitting))
-                }));
+                self.diagnostic_busy = true;
+                self.ipc.send(UiRequest::RunDiagnostics);
             }
             ScrollArea::vertical()
                 .id_salt("checks")
@@ -42,13 +39,13 @@ impl App {
                 });
         });
         card(ui, |ui| {
-            let logs = self.engine.logs();
             let mut copy = false;
             ui.horizontal(|ui| {
                 ui.strong("运行日志");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("清空日志").clicked() {
-                        logs.clear();
+                        self.logs.clear();
+                        self.command(IpcCommand::ClearLogs);
                     }
                     copy = ui.button("复制全部日志").clicked();
                 });
@@ -59,7 +56,7 @@ impl App {
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for entry in logs.snapshot() {
+                    for entry in &self.logs {
                         let (level, color) = match entry.level {
                             LogLevel::Info => ("信息", GRAY),
                             LogLevel::Warn => ("警告", AMBER),
@@ -103,6 +100,10 @@ impl App {
                     &mut self.draft.launch_on_startup,
                     "开机自动启动（后台托盘模式）",
                 );
+                ui.checkbox(
+                    &mut self.draft.hardware_decode,
+                    "启用硬件解码 (D3D11VA，默认关闭以防独显耗电)",
+                );
             });
             card(ui, |ui| {
                 ui.strong("外部工具");
@@ -113,7 +114,10 @@ impl App {
             ui.horizontal(|ui| {
                 if primary(ui, "保存设置") {
                     self.notice = Some(match self.save_settings() {
-                        Ok(()) => (GREEN, "设置已保存，工具路径将在下次连接时生效".into()),
+                        Ok(()) => (
+                            GREEN,
+                            "设置已保存，硬件解码和工具路径将在下次连接时生效".into(),
+                        ),
                         Err(e) => (RED, format!("保存设置失败：{e}")),
                     });
                 }
@@ -133,6 +137,7 @@ impl App {
             cfg.auto_reconnect = self.draft.auto_reconnect;
             cfg.minimize_to_tray = self.draft.minimize_to_tray;
             cfg.launch_on_startup = self.draft.launch_on_startup;
+            cfg.hardware_decode = self.draft.hardware_decode;
             cfg.adb_path = self.draft.adb_path.clone();
             cfg.scrcpy_server_path = self.draft.scrcpy_server_path.clone();
             cfg.ffmpeg_path = self.draft.ffmpeg_path.clone();
@@ -143,10 +148,12 @@ impl App {
             self.saved.save_to_path(&path)?;
             return Err(e);
         }
-        self.engine.set_config(runtime.clone())?;
+        self.ipc.send(UiRequest::Command(IpcCommand::ApplyConfig {
+            config: Box::new(runtime.clone()),
+            reconnect: false,
+        }));
         self.cfg = runtime;
         self.saved = next;
-        let _ = self.desktop.refresh.try_send(());
         Ok(())
     }
 }
