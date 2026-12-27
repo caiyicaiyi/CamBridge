@@ -166,11 +166,13 @@ impl AppConfig {
     pub fn validate(&self) -> Result<()> {
         if self.width < 16
             || self.height < 16
+            || self.width > 7680
+            || self.height > 4320
             || !self.width.is_multiple_of(2)
             || !self.height.is_multiple_of(2)
         {
             return Err(CamBridgeError::InvalidConfig(format!(
-                "resolution {}x{} must have even dimensions >= 16",
+                "resolution {}x{} must have even dimensions between 16x16 and 7680x4320",
                 self.width, self.height
             )));
         }
@@ -180,11 +182,23 @@ impl AppConfig {
                 self.fps
             )));
         }
-        if self.bitrate < 500_000 {
+        if self.bitrate < 500_000 || self.bitrate > i32::MAX as u32 {
             return Err(CamBridgeError::InvalidConfig(format!(
-                "bitrate {} is too low (minimum 500000 bps)",
-                self.bitrate
+                "bitrate {} out of supported range 500000..={}",
+                self.bitrate,
+                i32::MAX
             )));
+        }
+        if self.codec != "h264" {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "unsupported codec '{}': only 'h264' is supported",
+                self.codec
+            )));
+        }
+        if self.audio {
+            return Err(CamBridgeError::InvalidConfig(
+                "audio capture is not supported in v0.1".to_string(),
+            ));
         }
         if self.camera_id.trim().is_empty() {
             return Err(CamBridgeError::InvalidConfig(
@@ -267,5 +281,21 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn oversized_resolution_and_signed_bitrate_rejected() {
+        let big = AppConfig {
+            width: 32768,
+            height: 32768,
+            ..Default::default()
+        };
+        assert!(big.validate().is_err());
+
+        let high_bitrate = AppConfig {
+            bitrate: (i32::MAX as u32) + 1,
+            ..Default::default()
+        };
+        assert!(high_bitrate.validate().is_err());
     }
 }

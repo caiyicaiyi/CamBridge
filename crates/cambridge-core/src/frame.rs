@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -19,7 +19,14 @@ impl Resolution {
     }
 
     pub const fn nv12_byte_len(self) -> usize {
-        (self.width as usize) * (self.height as usize) * 3 / 2
+        self.y_plane_len() + self.uv_plane_len()
+    }
+
+    pub const fn checked_nv12_byte_len(self) -> Option<usize> {
+        let Some(y) = (self.width as usize).checked_mul(self.height as usize) else {
+            return None;
+        };
+        y.checked_add(y / 2)
     }
 
     pub const fn y_plane_len(self) -> usize {
@@ -27,7 +34,7 @@ impl Resolution {
     }
 
     pub const fn uv_plane_len(self) -> usize {
-        (self.width as usize) * (self.height as usize) / 2
+        ((self.width as usize) * (self.height as usize)) / 2
     }
 
     pub const fn is_valid_nv12(self) -> bool {
@@ -136,14 +143,19 @@ pub struct RgbaFrame {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct QueueState<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
 /// Bounded drop-oldest frame queue for low-latency real-time video streaming.
 /// Never allows unbounded memory growth or multi-frame latency buildup.
 #[derive(Debug)]
 pub struct BoundedFrameQueue<T> {
     capacity: usize,
-    inner: Mutex<VecDeque<T>>,
+    inner: Mutex<QueueState<T>>,
     not_empty: Condvar,
-    closed: AtomicBool,
     dropped_count: AtomicU64,
 }
 
@@ -152,61 +164,68 @@ impl<T> BoundedFrameQueue<T> {
         let cap = capacity.max(1);
         Arc::new(Self {
             capacity: cap,
-            inner: Mutex::new(VecDeque::with_capacity(cap)),
+            inner: Mutex::new(QueueState {
+                items: VecDeque::with_capacity(cap),
+                closed: false,
+            }),
             not_empty: Condvar::new(),
-            closed: AtomicBool::new(false),
             dropped_count: AtomicU64::new(0),
         })
     }
 
     /// Push a frame; if the queue is full, drops the oldest queued frame and returns `true` if a drop occurred.
     pub fn push_drop_oldest(&self, item: T) -> bool {
-        if self.closed.load(Ordering::Acquire) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
             return false;
         }
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut dropped = false;
-        while guard.len() >= self.capacity {
-            guard.pop_front();
+        while guard.items.len() >= self.capacity {
+            guard.items.pop_front();
             self.dropped_count.fetch_add(1, Ordering::Relaxed);
             dropped = true;
         }
-        guard.push_back(item);
+        guard.items.push_back(item);
         self.not_empty.notify_one();
         dropped
     }
 
     /// Pop the next frame, blocking up to `timeout` until a frame arrives or the queue closes.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<T> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() && !self.closed.load(Ordering::Acquire) {
-            let (g, _) = self
-                .not_empty
-                .wait_timeout(guard, timeout)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = g;
-        }
-        guard.pop_front()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self
+            .not_empty
+            .wait_timeout_while(guard, timeout, |state| {
+                state.items.is_empty() && !state.closed
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        guard.items.pop_front()
     }
 
     pub fn try_pop(&self) -> Option<T> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .items
             .pop_front()
     }
 
     pub fn clear(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .clear();
     }
 
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
         self.not_empty.notify_all();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     pub fn dropped_count(&self) -> u64 {
@@ -214,7 +233,11 @@ impl<T> BoundedFrameQueue<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -245,5 +268,19 @@ mod tests {
         assert_eq!(f.uv_plane().len(), 128);
         assert!(f.y_plane().iter().all(|&b| b == 0));
         assert!(f.uv_plane().iter().all(|&b| b == 128));
+    }
+
+    #[test]
+    fn close_wakes_blocked_consumer_and_rejects_late_pushes() {
+        let q = BoundedFrameQueue::<u32>::new(2);
+        let q_waiter = q.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || q_waiter.pop_timeout(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(30));
+        q.close();
+        assert_eq!(handle.join().unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!q.push_drop_oldest(42));
+        assert!(q.is_empty());
     }
 }
