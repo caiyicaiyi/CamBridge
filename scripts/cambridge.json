@@ -15,8 +15,8 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/cambridge-local/cambridge/releases/download/v0.3.0/cambridge-0.3.0-win64.zip",
-            "hash": "e28901a736e03a793426c08011031d626db74c165121837e03d0881180ebe036"
+            "url": "https://github.com/caiyicaiyi/CamBridge/releases/download/v0.3.0/cambridge-0.3.0-win64.zip",
+            "hash": "f075ef41c790fe4691955321a375e371193cf504bef36ad8540ee7f3530cc1d5"
         }
     },
     "bin": "cambridge.exe",
