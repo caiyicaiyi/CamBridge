@@ -42,7 +42,7 @@ use crate::wide;
 
 pub const INSTANCE_NAME: &str = r"Local\CamBridge-SingleInstance-v1";
 pub const PIPE_NAME: &str = r"\\.\pipe\CamBridge-IPC-v1";
-const LIMIT: usize = 64 * 1024;
+const LIMIT: usize = 512 * 1024;
 const POLL: Duration = Duration::from_millis(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -333,5 +333,105 @@ mod tests {
         let start = Instant::now();
         drop(server);
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn daemon_commands_and_large_logs_roundtrip() {
+        use cambridge_core::{
+            AndroidDevice, AppConfig, DeviceState, LogEntry, LogLevel, Rotation, TransformConfig,
+        };
+
+        let name = format!(r"\\.\pipe\CamBridge-daemon-cmds-{}", std::process::id());
+        let server = IpcServer::start_with_name(&name, |cmd| match cmd {
+            IpcCommand::ApplyConfig { config, reconnect } => {
+                IpcResponse::ok(format!("cfg:{}:{}", config.width, reconnect))
+            }
+            IpcCommand::UpdateTransform { transform } => {
+                IpcResponse::ok(format!("rot:{}", transform.rotation.degrees()))
+            }
+            IpcCommand::SetPreview { enabled } => IpcResponse::ok(format!("preview:{enabled}")),
+            IpcCommand::ListDevices => {
+                let mut r = IpcResponse::ok("devices");
+                r.devices = Some(vec![AndroidDevice {
+                    serial: "ABC123".into(),
+                    model: Some("Pixel".into()),
+                    product: None,
+                    transport_id: None,
+                    state: DeviceState::Device,
+                }]);
+                r
+            }
+            IpcCommand::GetLogs => {
+                let mut r = IpcResponse::ok("logs");
+                // Exceed the old 64 KiB limit to verify 512 KiB transport.
+                r.logs = Some(
+                    (0..256)
+                        .map(|i| LogEntry {
+                            timestamp_ms: i,
+                            level: LogLevel::Info,
+                            message: format!("{i:03} {}", "x".repeat(320)),
+                        })
+                        .collect(),
+                );
+                r
+            }
+            other => IpcResponse::err(format!("unexpected {other:?}")),
+        })
+        .unwrap();
+
+        let cfg = AppConfig {
+            width: 1280,
+            height: 720,
+            ..Default::default()
+        };
+        let r = send_ipc_command_named(
+            &name,
+            &IpcCommand::ApplyConfig {
+                config: Box::new(cfg),
+                reconnect: true,
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(r.ok);
+        assert_eq!(r.message, "cfg:1280:true");
+
+        let r = send_ipc_command_named(
+            &name,
+            &IpcCommand::UpdateTransform {
+                transform: TransformConfig {
+                    mirror_horizontal: true,
+                    rotation: Rotation::Deg180,
+                    ..Default::default()
+                },
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(r.ok);
+        assert_eq!(r.message, "rot:180");
+
+        let r = send_ipc_command_named(
+            &name,
+            &IpcCommand::SetPreview { enabled: true },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(r.ok);
+        assert_eq!(r.message, "preview:true");
+
+        let r = send_ipc_command_named(&name, &IpcCommand::ListDevices, Duration::from_secs(1))
+            .unwrap();
+        assert!(r.ok);
+        assert_eq!(r.devices.unwrap()[0].serial, "ABC123");
+
+        let r =
+            send_ipc_command_named(&name, &IpcCommand::GetLogs, Duration::from_secs(1)).unwrap();
+        assert!(r.ok);
+        let logs = r.logs.unwrap();
+        assert_eq!(logs.len(), 256);
+        assert!(serde_json::to_vec(&logs).unwrap().len() > 64 * 1024);
+
+        drop(server);
     }
 }

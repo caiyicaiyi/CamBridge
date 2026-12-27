@@ -5,14 +5,15 @@ use cambridge_core::{Resolution, Rotation};
 fn preview_requires_toggle_and_visibility_and_keeps_latest() {
     let engine = BridgeEngine::new(AppConfig::default());
     let mut scratch = None;
+    let mut last_preview = None;
     let mut frame = Nv12Frame::new_zeroed(16, 16, 0, 1).unwrap();
-    // Invalid input would fail inside nv12_to_rgba if the inactive tap did any work.
+    // Invalid input would fail inside nv12_to_rgba_downscaled if the inactive tap did any work.
     let mut invalid = frame.clone();
     invalid.data.clear();
     engine.set_preview_active(true);
     engine
         .shared
-        .publish_preview(&invalid, &mut scratch)
+        .publish_preview(&invalid, &mut scratch, &mut last_preview)
         .unwrap();
     assert!(scratch.is_none());
     let mut cfg = engine.config();
@@ -20,23 +21,104 @@ fn preview_requires_toggle_and_visibility_and_keeps_latest() {
     engine.set_config(cfg).unwrap();
     engine
         .shared
-        .publish_preview(&invalid, &mut scratch)
+        .publish_preview(&invalid, &mut scratch, &mut last_preview)
         .unwrap();
     assert!(engine.take_preview_frame().is_none());
     engine.set_preview_active(true);
-    engine.shared.publish_preview(&frame, &mut scratch).unwrap();
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
     frame.sequence += 1;
-    engine.shared.publish_preview(&frame, &mut scratch).unwrap();
+    // Reset throttle timestamp so we exercise slot replacement immediately.
+    last_preview = None;
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
     assert_eq!(scratch.as_ref().unwrap().sequence, 1);
     assert_eq!(engine.take_preview_frame().unwrap().sequence, 2);
     assert!(engine.take_preview_frame().is_none());
-    engine.shared.publish_preview(&frame, &mut scratch).unwrap();
+    last_preview = None;
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
     engine.set_preview_active(false);
     assert!(engine.take_preview_frame().is_none());
     engine
         .shared
-        .publish_preview(&invalid, &mut scratch)
+        .publish_preview(&invalid, &mut scratch, &mut last_preview)
         .unwrap();
+}
+
+#[test]
+fn preview_downscales_to_640x360_throttles_15fps_and_expires_lease() {
+    use crate::preview_shm::PreviewShmReader;
+
+    let shm_name = format!(r"Local\CamBridge-Preview-pipe-test-{}", std::process::id());
+    let writer = PreviewShmWriter::create_with_name(&shm_name).unwrap();
+    let mut reader = PreviewShmReader::open_with_name(&shm_name).unwrap();
+
+    let cfg = AppConfig {
+        preview: true,
+        ..Default::default()
+    };
+    let engine = BridgeEngine::new(cfg);
+    engine.attach_preview_shm(writer);
+    engine.set_preview_active(true);
+    assert!(reader.is_active());
+
+    let mut scratch = None;
+    let mut last_preview = None;
+    let mut frame = Nv12Frame::new_zeroed(1920, 1080, 0, 1).unwrap();
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
+
+    let mut shm_frame = RgbaFrame {
+        width: 0,
+        height: 0,
+        sequence: 0,
+        data: Vec::new(),
+    };
+    assert!(reader.read_into(&mut shm_frame));
+    assert_eq!((shm_frame.width, shm_frame.height), (640, 360));
+    assert_eq!(shm_frame.data.len(), 640 * 360 * 4);
+    let taken = engine.take_preview_frame().unwrap();
+    assert_eq!((taken.width, taken.height, taken.sequence), (640, 360, 1));
+
+    // Immediate next frame must be throttled (< 66 ms).
+    frame.sequence = 2;
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
+    assert!(engine.take_preview_frame().is_none());
+    assert!(!reader.read_into(&mut shm_frame));
+
+    // After 70 ms the next frame passes the 15 FPS gate.
+    thread::sleep(Duration::from_millis(75));
+    frame.sequence = 3;
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
+    assert_eq!(engine.take_preview_frame().unwrap().sequence, 3);
+    assert!(reader.read_into(&mut shm_frame));
+
+    // Expire preview lease: subsequent publish must skip and deactivate SHM.
+    engine.shared.preview_lease_until_ms.store(0, Release);
+    thread::sleep(Duration::from_millis(75));
+    frame.sequence = 4;
+    engine
+        .shared
+        .publish_preview(&frame, &mut scratch, &mut last_preview)
+        .unwrap();
+    assert!(engine.take_preview_frame().is_none());
+    assert!(!reader.is_active());
+    assert!(!engine.shared.preview_active.load(Acquire));
 }
 
 #[test]
@@ -120,6 +202,7 @@ powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText($env
 
 struct Source {
     frames: std::vec::IntoIter<Nv12Frame>,
+    recycled: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Source {
@@ -128,6 +211,7 @@ impl Source {
         frame.data[0] = 200;
         Self {
             frames: vec![frame; count].into_iter(),
+            recycled: Arc::default(),
         }
     }
 }
@@ -139,6 +223,9 @@ impl CaptureSession for Source {
             thread::sleep(timeout);
         }
         Ok(next)
+    }
+    fn recycle_frame(&self, _frame: Nv12Frame) {
+        self.recycled.fetch_add(1, Relaxed);
     }
     fn stop(&mut self) {}
 }
@@ -230,6 +317,7 @@ fn pump_borrows_identity_frame_then_runs_and_applies_live_transform() {
     assert_eq!(stats.frames_decoded, 13);
     assert_eq!(stats.frames_dropped, 1);
     assert_eq!((stats.current_width, stats.current_height), (16, 16));
+    assert_eq!(source.recycled.load(Relaxed), 2);
     assert!(engine.take_preview_frame().is_none());
 }
 
@@ -249,6 +337,7 @@ fn failed_first_write_closes_sink_without_reporting_running() {
     assert!(matches!(result, Err(CamBridgeError::VirtualCamera(_))));
     assert_eq!(engine.state(), PipelineState::Starting);
     assert_eq!(engine.stats().frames_written, 0);
+    assert_eq!(source.recycled.load(Relaxed), 1);
     assert!(sink.closed);
 }
 

@@ -1,9 +1,7 @@
-use eframe::egui::IconData;
-
 const SIZE: u32 = 32;
 
-pub fn window() -> IconData {
-    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+pub fn rgba() -> (Vec<u8>, u32, u32) {
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     // Four samples per axis keep the small ring and rounded corners smooth.
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -27,23 +25,30 @@ pub fn window() -> IconData {
             rgba.push(((inside * 255 + 8) / 16) as u8);
         }
     }
-    IconData {
+    (rgba, SIZE, SIZE)
+}
+
+#[allow(dead_code)]
+pub fn window() -> eframe::egui::IconData {
+    let (rgba, width, height) = rgba();
+    eframe::egui::IconData {
         rgba,
-        width: SIZE,
-        height: SIZE,
+        width,
+        height,
     }
 }
 
 pub fn tray() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
-    tray_icon::Icon::from_rgba(window().rgba, SIZE, SIZE)
+    let (rgba, width, height) = rgba();
+    tray_icon::Icon::from_rgba(rgba, width, height)
 }
 
 #[test]
 fn icon_contains_blue_white_and_transparency() {
-    let icon = window();
-    assert_eq!((icon.width, icon.height, icon.rgba.len()), (32, 32, 4096));
-    assert_eq!(icon.rgba[3], 0);
+    let (pixels, width, height) = rgba();
+    assert_eq!((width, height, pixels.len()), (32, 32, 4096));
+    assert_eq!(pixels[3], 0);
     for color in [[0, 103, 192, 255], [255; 4]] {
-        assert!(icon.rgba.as_chunks::<4>().0.contains(&color));
+        assert!(pixels.as_chunks::<4>().0.contains(&color));
     }
 }

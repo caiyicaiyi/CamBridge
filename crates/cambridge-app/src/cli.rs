@@ -18,6 +18,12 @@ pub struct CliArgs {
     /// 启动时隐藏主窗口
     #[arg(long)]
     pub tray: bool,
+    /// 内部参数：仅启动按需图形界面进程
+    #[arg(long, hide = true)]
+    pub ui_window: bool,
+    /// 内部参数：启动图形界面时直接打开设置页
+    #[arg(long, hide = true)]
+    pub open_settings: bool,
     /// 列出安卓设备
     #[arg(long)]
     pub list_devices: bool,
@@ -141,6 +147,12 @@ mod tests {
         let parse = |flag: &str| CliArgs::try_parse_from(["cambridge", flag]).unwrap();
         assert!(parse("--start").start);
         assert!(parse("--tray").tray);
+        assert!(parse("--ui-window").ui_window);
+        assert!(parse("--open-settings").open_settings);
+        let ui_settings =
+            CliArgs::try_parse_from(["cambridge", "--ui-window", "--open-settings"]).unwrap();
+        assert!(ui_settings.ui_window);
+        assert!(ui_settings.open_settings);
         assert!(parse("--list-devices").list_devices);
         assert!(parse("--list-cameras").list_cameras);
         assert!(parse("--diagnose").diagnose);
