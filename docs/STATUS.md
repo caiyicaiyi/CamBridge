@@ -1,7 +1,7 @@
 # CamBridge Project Status (`STATUS.md`)
 
 **Last Updated**: 2026-12-27
-**Current Phase**: Phase 3 — End-to-End Pipeline, IPC, CLI & GUI Integration
+**Current Phase**: Phase 4 — Independent Code Review, Packaging & Final Release Verification
 **Orca Run ID**: `run_b64996b474aa`
 **Coordinator Branch**: `caiyi/CamBridge`
 
@@ -19,8 +19,8 @@
 - [x] Workspace root, `cambridge-core`, and documentation committed (`aeca967`)
 - [x] PoC A (`cambridge-vcam`) implemented & hardware-verified via FFmpeg DirectShow (`e138604`, merged)
 - [x] PoC B (`cambridge-scrcpy`) implemented & hardware-verified on Redmi phone (`af3811b` + `6b40737`, merged)
-- [ ] End-to-end headless pipeline integrated & verified
-- [ ] GUI, System Tray, CLI, Single-Instance IPC implemented & integrated
+- [x] End-to-end headless pipeline integrated & hardware-verified (`9ed9fd8`, merged; Redmi -> OBS VCam -> FFmpeg 91/89 unique 1080p@30fps frames, 0 dropped)
+- [x] GUI, System Tray, CLI, Single-Instance IPC implemented & integrated (`1903f35`, merged; tray-hidden streaming & IPC `--status/--stop/--start/--quit` hardware verified)
 - [ ] Independent Codex code & safety review completed
 - [ ] Release build, PowerShell script, Scoop manifest, & E2E verification completed
 
@@ -29,6 +29,8 @@
 |---|---|---|---|
 | PoC A (`task_a83e59638d85`) | `ctx_721454e711b1` / `feature-virtual-camera` | Codex `gpt-6.3-astra` (`high`) | Merged & Hardware Verified |
 | PoC B (`task_6e4383241f42` / `task_8d65f9039b64`) | `ctx_9a079907a3c2` / `feature-scrcpy-client` | Codex `gpt-6.3-astra` (`xhigh`) | Merged & Hardware Verified |
+| Phase 3A (`task_68865495e1ce`) | `ctx_063436d523e8` / `feature-video-pipeline` | Codex `gpt-6.3-astra` (`high`) | Merged & E2E Hardware Verified |
+| Phase 3B (`task_482d4b949eaa`) | `ctx_a5c80359dcbf` / `feature-gui` | Codex `gpt-6.3-astra` (`medium`) | Merged & Hardware Verified |
 
 ## Known Notes / Risks
 - Currently `obs64.exe` and `scrcpy.exe` are running on the host (the user's legacy workaround). Before live hardware PoC verification, we will cleanly close them if they hold `OBSVirtualCamVideo` or phone `camera-id=0`, without touching any OBS configuration.
