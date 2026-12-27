@@ -1,3 +1,7 @@
+mod icon;
+mod tray;
+mod ui;
+
 use std::{
     io,
     process::ExitCode,
@@ -82,6 +86,7 @@ fn run(args: CliArgs) -> Result<()> {
         Err(e) if args.diagnose => (AppConfig::default(), Some(e)),
         Err(e) => return Err(e.into()),
     };
+    let saved = cfg.clone();
     args.apply_overrides(&mut cfg);
     if args.diagnose {
         let mut report = run_diagnostics(&cfg);
@@ -137,18 +142,8 @@ fn run(args: CliArgs) -> Result<()> {
     if let Some(seconds) = args.headless_run {
         run_console(engine, true, Some(seconds))
     } else {
-        launch_desktop(engine, args.start, args.tray)
+        ui::launch_desktop(engine, saved, args.start, args.tray)
     }
-}
-
-/// Phase 3B replaces this console host with the eframe event loop and tray.
-fn launch_desktop(engine: Arc<BridgeEngine>, start: bool, tray: bool) -> Result<()> {
-    let auto_start = start || engine.config().auto_start_on_launch;
-    if tray {
-        eprintln!("当前版本暂未提供托盘图标，正在使用控制台模式。");
-    }
-    println!("CamBridge 控制台已启动，可使用 --status 查询，使用 --quit 或 Ctrl+C 退出。");
-    run_console(engine, auto_start, None)
 }
 
 fn run_console(engine: Arc<BridgeEngine>, start: bool, headless: Option<u64>) -> Result<()> {
