@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cambridge_core::{
-    AppConfig, BoundedFrameQueue, CamBridgeError, CaptureSession, Nv12Frame, PipelineStats, Result,
-    VideoDecoder,
+    AppConfig, BoundedFrameQueue, CamBridgeError, CaptureSession, Nv12BufferPool, Nv12Frame,
+    PipelineStats, Result, VideoDecoder,
 };
 
 use crate::adb::{AdbClient, AdbTunnel, TunnelMode, check_cancel};
@@ -27,6 +27,7 @@ pub struct CaptureOptions {
     pub fps: u32,
     pub bitrate: u32,
     pub codec: String,
+    pub hardware_decode: bool,
     pub tool_paths: ToolPaths,
 }
 
@@ -45,6 +46,7 @@ impl CaptureOptions {
             fps: cfg.fps,
             bitrate: cfg.bitrate,
             codec: cfg.codec.clone(),
+            hardware_decode: cfg.hardware_decode,
             tool_paths: discover_tools_cancellable(cfg, cancel)?,
         })
     }
@@ -159,6 +161,7 @@ fn pump(mut demux: ScrcpyVideoDemuxer<impl Read>, decoder: &mut FfmpegPipeDecode
 pub struct ScrcpyCaptureSession {
     control: Arc<DecoderControl>,
     worker: Option<JoinHandle<()>>,
+    pool: Arc<Nv12BufferPool>,
     frames: Arc<BoundedFrameQueue<Nv12Frame>>,
     stats: Arc<PipelineStats>,
     device_name: String,
@@ -211,11 +214,17 @@ impl ScrcpyCaptureSession {
                 info.codec_id
             )));
         }
-        let mut decoder = FfmpegPipeDecoder::new(&tools.ffmpeg, info.width, info.height)?;
+        let mut decoder = FfmpegPipeDecoder::new_with_hardware_decode(
+            &tools.ffmpeg,
+            info.width,
+            info.height,
+            opts.hardware_decode,
+        )?;
         let control = decoder.control.clone();
         let stopped = control.clone();
         let video = VideoSocket::new(handshake.stream, move || stopped.is_stopped())?;
         let demux = ScrcpyVideoDemuxer::new(BufReader::new(video));
+        let pool = decoder.pool();
         let frames = decoder.frames.clone();
         let stats = decoder.stats.clone();
         let error = Arc::new(OnceLock::new());
@@ -238,12 +247,21 @@ impl ScrcpyCaptureSession {
         Ok(Self {
             control,
             worker: Some(worker),
+            pool,
             frames,
             stats,
             device_name: info.device_name,
             error,
             failure,
         })
+    }
+
+    pub fn recycle_frame(&self, frame: Nv12Frame) {
+        self.pool.recycle(frame.data);
+    }
+
+    pub fn pool(&self) -> Arc<Nv12BufferPool> {
+        self.pool.clone()
     }
 
     pub fn stats(&self) -> Arc<PipelineStats> {
@@ -285,6 +303,7 @@ impl CaptureSession for ScrcpyCaptureSession {
             tracing::error!("capture worker panicked");
         }
         self.frames.clear();
+        self.pool.clear();
     }
 }
 

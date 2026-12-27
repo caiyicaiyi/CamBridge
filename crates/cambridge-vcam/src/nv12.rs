@@ -1,5 +1,6 @@
 use cambridge_core::{
     CamBridgeError, Nv12Frame, Resolution, Result, RgbaFrame, Rotation, ScaleMode, TransformConfig,
+    preview_dimensions,
 };
 
 pub(crate) fn frame_len(res: Resolution) -> Result<usize> {
@@ -191,6 +192,18 @@ fn sample(i: usize, from: usize, to: usize) -> usize {
     (i * from + from / 2) / to
 }
 
+#[inline]
+fn bt601_to_rgba(y: u8, u: i32, v: i32) -> [u8; 4] {
+    let c = 298 * (y as i32 - 16) + 128;
+    let channel = |delta: i32| ((c + delta) >> 8).clamp(0, 255) as u8;
+    [
+        channel(409 * v),
+        channel(-100 * u - 208 * v),
+        channel(516 * u),
+        255,
+    ]
+}
+
 /// Convert limited-range BT.601 NV12 to opaque RGBA8 in a reusable buffer.
 pub fn nv12_to_rgba(frame: &Nv12Frame, out: &mut RgbaFrame) -> Result<()> {
     let res = validate(frame)?;
@@ -217,15 +230,49 @@ pub fn nv12_to_rgba(frame: &Nv12Frame, out: &mut RgbaFrame) -> Result<()> {
             let u = pair[0] as i32 - 128;
             let v = pair[1] as i32 - 128;
             for (&y, pixel) in ys.iter().zip(pixels.as_chunks_mut::<4>().0) {
-                let c = 298 * (y as i32 - 16) + 128;
-                let channel = |delta: i32| ((c + delta) >> 8).clamp(0, 255) as u8;
-                pixel.copy_from_slice(&[
-                    channel(409 * v),
-                    channel(-100 * u - 208 * v),
-                    channel(516 * u),
-                    255,
-                ]);
+                pixel.copy_from_slice(&bt601_to_rgba(y, u, v));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Convert and downscale limited-range BT.601 NV12 directly to opaque RGBA8 in a single pass.
+pub fn nv12_to_rgba_downscaled(
+    frame: &Nv12Frame,
+    max_width: u32,
+    max_height: u32,
+    out: &mut RgbaFrame,
+) -> Result<()> {
+    let source = validate(frame)?;
+    let target = preview_dimensions(source, max_width, max_height);
+    if target == source {
+        return nv12_to_rgba(frame, out);
+    }
+
+    let src_w = source.width as usize;
+    let src_h = source.height as usize;
+    let dst_w = target.width as usize;
+    let dst_h = target.height as usize;
+    let y_plane = frame.y_plane();
+    let uv_plane = frame.uv_plane();
+
+    out.width = target.width;
+    out.height = target.height;
+    out.sequence = frame.sequence;
+    out.data.resize(dst_w * dst_h * 4, 0);
+
+    for (dst_y, rgba_row) in out.data.chunks_exact_mut(dst_w * 4).enumerate() {
+        let src_y = sample(dst_y, src_h, dst_h).min(src_h - 1);
+        let y_row = &y_plane[src_y * src_w..(src_y + 1) * src_w];
+        let uv_start = (src_y / 2) * src_w;
+        let uv_row = &uv_plane[uv_start..uv_start + src_w];
+        for (dst_x, pixel) in rgba_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let src_x = sample(dst_x, src_w, dst_w).min(src_w - 1);
+            let uv_idx = (src_x / 2) * 2;
+            let u = uv_row[uv_idx] as i32 - 128;
+            let v = uv_row[uv_idx + 1] as i32 - 128;
+            pixel.copy_from_slice(&bt601_to_rgba(y_row[src_x], u, v));
         }
     }
     Ok(())
