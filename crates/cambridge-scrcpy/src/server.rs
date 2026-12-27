@@ -1,0 +1,313 @@
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use cambridge_core::{CamBridgeError, CameraFacing, CameraInfo, CameraSize, Result};
+
+use crate::adb::{AdbClient, SERVER_PATH};
+use crate::{CaptureOptions, ToolPaths};
+
+fn size(s: &str) -> Option<CameraSize> {
+    let (w, h) = s.trim().split_once('x')?;
+    let width = w.parse().ok()?;
+    let height = h.parse().ok()?;
+    (width > 0 && height > 0).then_some(CameraSize { width, height })
+}
+
+fn camera(summary: &str) -> Option<CameraInfo> {
+    let id = summary.split_whitespace().next()?.to_owned();
+    let fields = summary
+        .split_once('(')
+        .map_or("", |(_, s)| s.trim_end_matches(')'));
+    let facing = match fields.split(',').next()?.trim() {
+        "back" => CameraFacing::Back,
+        "front" => CameraFacing::Front,
+        "external" => CameraFacing::External,
+        _ => CameraFacing::Unknown,
+    };
+    let supported_fps = fields
+        .split_once("fps={")
+        .and_then(|(_, fps)| fps.split_once('}'))
+        .map(|(list, _)| {
+            list.split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(CameraInfo {
+        id,
+        facing,
+        active_array_size: fields.split(',').find_map(size),
+        supported_fps,
+        supported_sizes: vec![],
+        zoom_range: fields
+            .split_once("zoom-range=")
+            .map(|(_, s)| s.trim().into()),
+    })
+}
+
+pub fn parse_cameras(text: &str) -> Vec<CameraInfo> {
+    let mut cameras = Vec::new();
+    let mut high_speed = false;
+    for line in text.lines().map(str::trim) {
+        if let Some((_, summary)) = line.split_once("--camera-id=") {
+            high_speed = false;
+            cameras.extend(camera(summary));
+        } else if line.contains("--camera-high-speed") {
+            // Those sizes require a different capture mode.
+            high_speed = true;
+        } else if !high_speed
+            && let Some(cam) = cameras.last_mut()
+            && let Some(res) = line.split_whitespace().find_map(size)
+            && !cam.supported_sizes.contains(&res)
+        {
+            cam.supported_sizes.push(res);
+        }
+    }
+    cameras
+}
+
+// adb shell joins its arguments before running the device shell. Only pass
+// literal tokens for user-supplied values, including opaque Camera2 IDs.
+fn shell_value(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn server_command(adb: &AdbClient, tools: &ToolPaths, serial: &str) -> Command {
+    let mut cmd = adb.device(serial);
+    cmd.arg("shell")
+        .arg(format!("CLASSPATH={SERVER_PATH}"))
+        .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
+        .arg(shell_value(&tools.scrcpy_version));
+    cmd
+}
+
+pub fn list_cameras(adb: &AdbClient, tools: &ToolPaths, serial: &str) -> Result<Vec<CameraInfo>> {
+    adb.push_server(serial, &tools.scrcpy_server)?;
+    let output = server_command(adb, tools, serial)
+        .args([
+            "log_level=info",
+            "list_cameras=true",
+            "list_camera_sizes=true",
+            "cleanup=true",
+        ])
+        .output()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cameras = parse_cameras(&text);
+    if !output.status.success() || cameras.is_empty() && text.lines().any(is_camera_error) {
+        return Err(server_error(text.trim()));
+    }
+    Ok(cameras)
+}
+
+fn is_camera_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "permission denied",
+        "permission denial",
+        "securityexception",
+        "camera_in_use",
+        "cameras_in_use",
+        "camera_disabled",
+        "camera is being used",
+        "camera is in use",
+        "camera is busy",
+        "camera busy",
+        "cameraaccessexception",
+        "failed to open camera",
+        "could not open camera",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+fn server_error(message: &str) -> CamBridgeError {
+    if is_camera_error(message) {
+        CamBridgeError::CameraBusy(format!(
+            "{message} (close other camera apps and check camera access)"
+        ))
+    } else {
+        CamBridgeError::Adb(format!("scrcpy-server: {message}"))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Diagnostics(Arc<Mutex<Option<String>>>);
+
+impl Diagnostics {
+    fn read(&self, pipe: impl Read) {
+        for line in BufReader::new(pipe)
+            .lines()
+            .map_while(std::result::Result::ok)
+        {
+            tracing::info!(target: "scrcpy_server", "{line}");
+            if is_camera_error(&line) || line.contains("ERROR") || line.contains("Exception") {
+                let mut error = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if error.is_none() || is_camera_error(&line) {
+                    *error = Some(line);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<CamBridgeError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .map(server_error)
+    }
+}
+
+pub struct ScrcpyServerProcess {
+    child: Child,
+    readers: Vec<JoinHandle<()>>,
+    pub(crate) diagnostics: Diagnostics,
+}
+
+impl ScrcpyServerProcess {
+    pub fn spawn(
+        adb: &AdbClient,
+        serial: &str,
+        opts: &CaptureOptions,
+        scid: u32,
+        forward: bool,
+    ) -> Result<Self> {
+        let mut cmd = server_command(adb, &opts.tool_paths, serial);
+        cmd.arg(format!("scid={scid:08x}"))
+            .args([
+                "log_level=info",
+                "video=true",
+                "audio=false",
+                "control=false",
+                "video_source=camera",
+            ])
+            .arg(format!("camera_id={}", shell_value(&opts.camera_id)))
+            .arg(format!("camera_size={}x{}", opts.width, opts.height))
+            .arg(format!("camera_fps={}", opts.fps))
+            .arg(format!("video_bit_rate={}", opts.bitrate))
+            .args(["video_codec=h264", "cleanup=true"]);
+        if forward {
+            cmd.arg("tunnel_forward=true");
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut server = Self {
+            child,
+            readers: vec![],
+            diagnostics: Diagnostics::default(),
+        };
+        let stdout = server.child.stdout.take().unwrap();
+        let stderr = server.child.stderr.take().unwrap();
+        let log = server.diagnostics.clone();
+        server
+            .readers
+            .push(thread::Builder::new().spawn(move || log.read(stdout))?);
+        let log = server.diagnostics.clone();
+        server
+            .readers
+            .push(thread::Builder::new().spawn(move || log.read(stderr))?);
+        Ok(server)
+    }
+
+    pub(crate) fn check_running(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            self.join();
+            return Err(self
+                .diagnostics
+                .error()
+                .unwrap_or_else(|| server_error(&format!("exited early ({status})"))));
+        }
+        if let Some(e @ CamBridgeError::CameraBusy(_)) = self.diagnostics.error() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn join(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for ScrcpyServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_modes() {
+        let cameras = parse_cameras(
+            "[server] INFO: List of cameras:\r\n
+    --camera-id=0    (back, 4624x3472, fps={10, 15, 24, 30}, zoom-range=[1, 10])
+        1920x1080
+        1280x720
+      High speed capture (--camera-high-speed):
+        640x480 (fps={120, 240})
+    --camera-id=2a    (front, 2048x1536, fps={30})
+        1280x720
+    --camera-id=usb    (external)
+    --camera-id=4    (unknown)",
+        );
+        assert_eq!(cameras.len(), 4);
+        assert_eq!(
+            cameras[0],
+            CameraInfo {
+                id: "0".into(),
+                facing: CameraFacing::Back,
+                active_array_size: size("4624x3472"),
+                supported_fps: vec![10, 15, 24, 30],
+                supported_sizes: vec![size("1920x1080").unwrap(), size("1280x720").unwrap()],
+                zoom_range: Some("[1, 10]".into()),
+            }
+        );
+        assert_eq!(cameras[1].id, "2a");
+        assert_eq!(cameras[1].facing, CameraFacing::Front);
+        assert_eq!(cameras[1].supported_sizes.len(), 1);
+        assert_eq!(cameras[2].facing, CameraFacing::External);
+        assert_eq!(cameras[3].facing, CameraFacing::Unknown);
+        assert_eq!(cameras[3].active_array_size, None);
+        assert!(parse_cameras("(none)").is_empty());
+    }
+
+    #[test]
+    fn detect_busy_and_permission_failures() {
+        for msg in [
+            "CameraAccessException: CAMERA_IN_USE",
+            "java.lang.SecurityException: Permission Denial",
+        ] {
+            let log = Diagnostics::default();
+            log.read(msg.as_bytes());
+            assert!(matches!(log.error(), Some(CamBridgeError::CameraBusy(_))));
+        }
+    }
+
+    #[test]
+    fn quote_shell_arguments() {
+        assert_eq!(shell_value("camera-2"), "camera-2");
+        assert_eq!(shell_value("a'; echo b"), "'a'\\''; echo b'");
+    }
+}
