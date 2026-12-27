@@ -283,12 +283,9 @@ mod tests {
     #[test]
     fn pipe_roundtrip_and_shutdown() {
         let name = format!(r"\\.\pipe\CamBridge-test-{}", std::process::id());
-        let mut server = IpcServer::start_with_name(&name, |cmd| IpcResponse {
-            ok: true,
-            message: format!("收到 {cmd:?}"),
-            status: None,
-        })
-        .unwrap();
+        let mut server =
+            IpcServer::start_with_name(&name, |cmd| IpcResponse::ok(format!("收到 {cmd:?}")))
+                .unwrap();
         for cmd in [
             IpcCommand::Start,
             IpcCommand::Status,
@@ -313,11 +310,7 @@ mod tests {
             if cmd == IpcCommand::Start {
                 thread::sleep(Duration::from_millis(80));
             }
-            IpcResponse {
-                ok: true,
-                message: "ok".into(),
-                status: None,
-            }
+            IpcResponse::ok("ok")
         })
         .unwrap();
         let result = send_ipc_command_named(&name, &IpcCommand::Start, Duration::from_millis(20));

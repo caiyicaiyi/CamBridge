@@ -158,23 +158,16 @@ fn run_console(engine: Arc<BridgeEngine>, start: bool, headless: Option<u64>) ->
     }
     let (tx, rx) = crossbeam_channel::bounded(16);
     let control = engine.clone();
-    let mut server = IpcServer::start(move |cmd| {
-        let (ok, message, status) = match cmd {
-            IpcCommand::Status => {
-                let status = control.status();
-                (true, status.state.zh_label(), Some(status))
-            }
-            IpcCommand::ShowWindow | IpcCommand::OpenSettings => {
-                (false, "当前实例在控制台模式运行，没有图形界面".into(), None)
-            }
-            _ if tx.try_send(cmd.clone()).is_ok() => (true, "已提交控制命令".into(), None),
-            _ => (false, "控制队列已满，请稍后重试".into(), None),
-        };
-        IpcResponse {
-            ok,
-            message,
-            status,
+    let mut server = IpcServer::start(move |cmd| match cmd {
+        IpcCommand::Status => {
+            let status = control.status();
+            IpcResponse::with_status(status.state.zh_label(), status)
         }
+        IpcCommand::ShowWindow | IpcCommand::OpenSettings => {
+            IpcResponse::err("当前实例在控制台模式运行，没有图形界面")
+        }
+        _ if tx.try_send(cmd.clone()).is_ok() => IpcResponse::ok("已提交控制命令"),
+        _ => IpcResponse::err("控制队列已满，请稍后重试"),
     })?;
     if start {
         engine.start()?;

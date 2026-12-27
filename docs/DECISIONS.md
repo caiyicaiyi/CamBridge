@@ -36,3 +36,13 @@
 ## ADR-006: License Selection
 - **Date**: 2026-12-27
 - **Decision**: Dual-license / **MIT** license for CamBridge. All Rust crate dependencies are MIT / Apache-2.0 / BSD / Zlib / ISC compatible. External tools (`adb`, `scrcpy-server` Apache-2.0, `ffmpeg` GPL/LGPL, `OBS Virtual Camera` GPL-2.0) are invoked only across OS process or IPC/DirectShow boundaries and are not statically linked into CamBridge.
+
+## ADR-007: Low-RAM On-Demand GUI Process & Quiet Decode Defaults
+- **Date**: 2026-12-27
+- **Context**: Live profiling on Intel i9-13900HX + RTX 4050 Laptop showed:
+  - Pure Rust headless streaming uses only **5.62 MB** private RAM and **1.6%** of one CPU core.
+  - Hosting `eframe` (OpenGL) inside the persistent tray process mapped `nvoglv64.dll` (~41 MB) + `nvgpucomp64.dll` + `msyh.ttc` (~19 MB), raising private RAM to **110 MB**.
+  - Enabling FFmpeg `-hwaccel d3d11va` woke the RTX 4050 from **2.5 W (`P8`)** to **11.3 W (`P5`)**, whereas bounded software decode (`-threads 2`) kept the dGPU asleep at **2.5 W** without waking all P-cores.
+- **Decision**:
+  1. Run the persistent tray host as a pure-Win32 message loop (`cambridge.exe` / `--tray`, zero OpenGL/eframe/font loading) and spawn `cambridge.exe --ui-window` strictly on demand; closing the window to tray terminates the UI child so Windows immediately frees ~100 MB of GPU driver and font memory.
+  2. Default FFmpeg to `-threads 2` quiet software decode with opt-in `hardware_decode` (`-hwaccel d3d11va` with automatic fallback), reuse NV12 frame buffers via `Nv12BufferPool`, downscale preview to `<= 640x360 @ 15fps` over dedicated preview SHM, and suspend periodic `adb devices -l` polling while actively streaming.

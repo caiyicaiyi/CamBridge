@@ -87,6 +87,9 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Opt-in D3D11VA hardware H.264 decode (default false uses quiet `-threads 2` CPU decode so laptop dGPUs stay asleep in P8).
+    #[serde(default)]
+    pub hardware_decode: bool,
     #[serde(default)]
     pub transform: TransformConfig,
     /// Optional explicit tool paths (discovered automatically when None).
@@ -150,6 +153,7 @@ impl Default for AppConfig {
             auto_start_on_launch: default_auto_start_on_launch(),
             minimize_to_tray: default_minimize_to_tray(),
             launch_on_startup: false,
+            hardware_decode: false,
             transform: TransformConfig::default(),
             adb_path: None,
             scrcpy_server_path: None,

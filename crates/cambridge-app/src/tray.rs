@@ -129,22 +129,12 @@ impl Desktop {
         let server = IpcServer::start(move |cmd| {
             if cmd == IpcCommand::Status {
                 let status = control.status();
-                return IpcResponse {
-                    ok: true,
-                    message: status.state.zh_label(),
-                    status: Some(status),
-                };
+                return IpcResponse::with_status(status.state.zh_label(), status);
             }
-            let ok = send.try_send(cmd).is_ok();
-            IpcResponse {
-                ok,
-                message: if ok {
-                    "已提交控制命令"
-                } else {
-                    "控制队列已满，请稍后重试"
-                }
-                .into(),
-                status: None,
+            if send.try_send(cmd).is_ok() {
+                IpcResponse::ok("已提交控制命令")
+            } else {
+                IpcResponse::err("控制队列已满，请稍后重试")
             }
         })?;
         let quitting = Arc::new(AtomicBool::new(false));

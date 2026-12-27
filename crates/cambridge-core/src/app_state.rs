@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, TransformConfig};
+use crate::device::{AndroidDevice, CameraInfo};
 use crate::frame::Resolution;
-use crate::stats::PipelineStatsSnapshot;
+use crate::stats::{DiagnosticsReport, PipelineStatsSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -66,13 +67,79 @@ pub enum IpcCommand {
     OpenSettings,
     Quit,
     Status,
+    ListDevices,
+    ListCameras {
+        #[serde(default)]
+        serial: Option<String>,
+    },
+    RunDiagnostics,
+    GetLogs,
+    ClearLogs,
+    ApplyConfig {
+        config: Box<AppConfig>,
+        #[serde(default)]
+        reconnect: bool,
+    },
+    UpdateTransform {
+        transform: TransformConfig,
+    },
+    SetPreview {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub ok: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AppStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<Vec<AndroidDevice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cameras: Option<Vec<CameraInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticsReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<Vec<LogEntry>>,
+}
+
+impl IpcResponse {
+    pub fn ok(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            status: None,
+            devices: None,
+            cameras: None,
+            diagnostics: None,
+            logs: None,
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            status: None,
+            devices: None,
+            cameras: None,
+            diagnostics: None,
+            logs: None,
+        }
+    }
+
+    pub fn with_status(message: impl Into<String>, status: AppStatus) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            status: Some(status),
+            devices: None,
+            cameras: None,
+            diagnostics: None,
+            logs: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

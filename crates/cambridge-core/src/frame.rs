@@ -7,6 +7,72 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CamBridgeError, Result};
 
+/// Compute aspect-preserving even dimensions bounded by `(max_width, max_height)`.
+pub fn preview_dimensions(src: Resolution, max_width: u32, max_height: u32) -> Resolution {
+    let max_w = max_width.max(2) & !1;
+    let max_h = max_height.max(2) & !1;
+    if src.width <= max_w && src.height <= max_h {
+        return Resolution::new(src.width.max(2) & !1, src.height.max(2) & !1);
+    }
+    let w_by_h = (u64::from(src.width) * u64::from(max_h)) / u64::from(src.height.max(1));
+    let (w, h) = if w_by_h <= u64::from(max_w) {
+        (w_by_h as u32, max_h)
+    } else {
+        let h_by_w = (u64::from(src.height) * u64::from(max_w)) / u64::from(src.width.max(1));
+        (max_w, h_by_w as u32)
+    };
+    Resolution::new((w & !1).max(2), (h & !1).max(2))
+}
+
+/// Bounded recycler for raw NV12 byte buffers so 1080p30 decoding avoids ~90 MiB/s heap churn.
+#[derive(Debug)]
+pub struct Nv12BufferPool {
+    capacity: usize,
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Nv12BufferPool {
+    pub fn new(capacity: usize) -> Arc<Self> {
+        let cap = capacity.max(1);
+        Arc::new(Self {
+            capacity: cap,
+            buffers: Mutex::new(Vec::with_capacity(cap)),
+        })
+    }
+
+    /// Take a buffer of exact `byte_len`, reusing a pooled allocation when available.
+    pub fn checkout(&self, byte_len: usize) -> Vec<u8> {
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|b| b.len() == byte_len) {
+            return guard.swap_remove(pos);
+        }
+        if let Some(mut buf) = guard.pop() {
+            buf.resize(byte_len, 0);
+            return buf;
+        }
+        drop(guard);
+        vec![0u8; byte_len]
+    }
+
+    /// Return a buffer to the pool if space remains; excess buffers are dropped immediately.
+    pub fn recycle(&self, buf: Vec<u8>) {
+        if buf.is_empty() {
+            return;
+        }
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.capacity {
+            guard.push(buf);
+        }
+    }
+
+    pub fn clear(&self) {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub width: u32,
@@ -173,6 +239,22 @@ impl<T> BoundedFrameQueue<T> {
         })
     }
 
+    /// Push a frame; if the queue is full, drops and returns the oldest queued frame so callers can recycle buffers.
+    pub fn push_drop_oldest_returning(&self, item: T) -> Option<T> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Some(item);
+        }
+        let mut evicted = None;
+        while guard.items.len() >= self.capacity {
+            evicted = guard.items.pop_front();
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+        }
+        guard.items.push_back(item);
+        self.not_empty.notify_one();
+        evicted
+    }
+
     /// Push a frame; if the queue is full, drops the oldest queued frame and returns `true` if a drop occurred.
     pub fn push_drop_oldest(&self, item: T) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,5 +364,35 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!q.push_drop_oldest(42));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn buffer_pool_reuses_allocation_and_respects_capacity() {
+        let pool = Nv12BufferPool::new(2);
+        let b1 = pool.checkout(64);
+        let ptr = b1.as_ptr();
+        pool.recycle(b1);
+        let b2 = pool.checkout(64);
+        assert_eq!(b2.as_ptr(), ptr);
+        pool.recycle(b2);
+        pool.recycle(vec![0u8; 64]);
+        pool.recycle(vec![0u8; 64]);
+        assert_eq!(pool.buffers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preview_dimensions_preserve_aspect_and_even_bounds() {
+        assert_eq!(
+            preview_dimensions(Resolution::new(1920, 1080), 640, 360),
+            Resolution::new(640, 360)
+        );
+        assert_eq!(
+            preview_dimensions(Resolution::new(1080, 1920), 640, 360),
+            Resolution::new(202, 360)
+        );
+        assert_eq!(
+            preview_dimensions(Resolution::new(320, 240), 640, 360),
+            Resolution::new(320, 240)
+        );
     }
 }

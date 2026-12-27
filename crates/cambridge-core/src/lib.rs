@@ -12,7 +12,10 @@ pub use app_state::{
 pub use config::{AppConfig, Rotation, ScaleMode, TransformConfig};
 pub use device::{AndroidDevice, CameraFacing, CameraInfo, CameraSize, DeviceState};
 pub use error::{CamBridgeError, Result};
-pub use frame::{BoundedFrameQueue, Nv12Frame, PixelFormat, Resolution, RgbaFrame};
+pub use frame::{
+    BoundedFrameQueue, Nv12BufferPool, Nv12Frame, PixelFormat, Resolution, RgbaFrame,
+    preview_dimensions,
+};
 pub use stats::{
     DiagnosticCheck, DiagnosticSeverity, DiagnosticsReport, PipelineStats, PipelineStatsSnapshot,
 };
