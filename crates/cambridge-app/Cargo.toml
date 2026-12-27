@@ -15,7 +15,6 @@ cambridge-scrcpy.workspace = true
 cambridge-vcam.workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
-eframe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

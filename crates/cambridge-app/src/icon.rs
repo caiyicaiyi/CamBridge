@@ -28,16 +28,6 @@ pub fn rgba() -> (Vec<u8>, u32, u32) {
     (rgba, SIZE, SIZE)
 }
 
-#[allow(dead_code)]
-pub fn window() -> eframe::egui::IconData {
-    let (rgba, width, height) = rgba();
-    eframe::egui::IconData {
-        rgba,
-        width,
-        height,
-    }
-}
-
 pub fn tray() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
     let (rgba, width, height) = rgba();
     tray_icon::Icon::from_rgba(rgba, width, height)
