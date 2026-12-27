@@ -8,6 +8,7 @@ license.workspace = true
 cambridge-core.workspace = true
 crossbeam-channel.workspace = true
 tracing.workspace = true
+windows.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]

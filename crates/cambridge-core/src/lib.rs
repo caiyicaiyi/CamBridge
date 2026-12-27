@@ -9,7 +9,7 @@ pub mod traits;
 pub use app_state::{
     AppStatus, IpcCommand, IpcResponse, LogBuffer, LogEntry, LogLevel, PipelineState,
 };
-pub use config::{AppConfig, Rotation, ScaleMode, TransformConfig};
+pub use config::{AppConfig, DecoderBackend, Rotation, ScaleMode, TransformConfig};
 pub use device::{AndroidDevice, CameraFacing, CameraInfo, CameraSize, DeviceState};
 pub use error::{CamBridgeError, Result};
 pub use frame::{

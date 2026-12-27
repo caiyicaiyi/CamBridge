@@ -37,6 +37,18 @@ impl Rotation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DecoderBackend {
+    /// Prefer built-in Windows Media Foundation H.264 decoder; fall back to FFmpeg if unavailable.
+    #[default]
+    Auto,
+    /// Built-in Windows Media Foundation H.264 MFT (zero external FFmpeg process).
+    MediaFoundation,
+    /// External `ffmpeg.exe` pipe decoder.
+    Ffmpeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScaleMode {
     /// Preserve source aspect ratio with letterbox/pillarbox black bars.
     #[default]
@@ -87,7 +99,10 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub launch_on_startup: bool,
-    /// Opt-in D3D11VA hardware H.264 decode (default false uses quiet `-threads 2` CPU decode so laptop dGPUs stay asleep in P8).
+    /// Video decoder backend (`auto` prefers native Windows Media Foundation with FFmpeg fallback).
+    #[serde(default)]
+    pub decoder_backend: DecoderBackend,
+    /// Opt-in D3D11VA hardware H.264 decode for FFmpeg fallback (default false keeps laptop dGPUs asleep).
     #[serde(default)]
     pub hardware_decode: bool,
     #[serde(default)]
@@ -153,6 +168,7 @@ impl Default for AppConfig {
             auto_start_on_launch: default_auto_start_on_launch(),
             minimize_to_tray: default_minimize_to_tray(),
             launch_on_startup: false,
+            decoder_backend: DecoderBackend::Auto,
             hardware_decode: false,
             transform: TransformConfig::default(),
             adb_path: None,
