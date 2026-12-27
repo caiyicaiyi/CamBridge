@@ -155,3 +155,54 @@ fn prepend_latest_config_to_first_packet_and_every_keyframe() {
     assert_eq!(merge(&[6], true, false), None);
     assert_eq!(merge(&[7], false, true), Some(vec![6, 7]));
 }
+
+#[test]
+fn audio_demuxer_raw_packets_and_graceful_disable() {
+    let mut raw_stream = CODEC_ID_RAW.to_be_bytes().to_vec();
+    raw_stream.extend(media(1234, &[0x11, 0x22, 0x33, 0x44]));
+    raw_stream.extend(media(FLAG_CONFIG | 5678, &[0xAA, 0xBB]));
+    let mut demux = ScrcpyAudioDemuxer::new(&raw_stream[..]);
+    assert_eq!(demux.handshake().unwrap(), AudioHandshake::Raw);
+    assert_eq!(
+        demux.next_packet().unwrap(),
+        Some(AudioPacket {
+            data: vec![0x11, 0x22, 0x33, 0x44],
+            pts_us: 1234,
+            is_config: false,
+        })
+    );
+    assert_eq!(
+        demux.next_packet().unwrap(),
+        Some(AudioPacket {
+            data: vec![0xAA, 0xBB],
+            pts_us: 5678,
+            is_config: true,
+        })
+    );
+    assert_eq!(demux.next_packet().unwrap(), None);
+
+    assert_eq!(
+        ScrcpyAudioDemuxer::new(&0u32.to_be_bytes()[..])
+            .handshake()
+            .unwrap(),
+        AudioHandshake::Disabled
+    );
+    assert_eq!(
+        ScrcpyAudioDemuxer::new(&1u32.to_be_bytes()[..])
+            .handshake()
+            .unwrap(),
+        AudioHandshake::ConfigError
+    );
+    assert!(matches!(
+        ScrcpyAudioDemuxer::new(&CODEC_ID_H264.to_be_bytes()[..]).handshake(),
+        Err(CamBridgeError::Protocol(s)) if s.contains("unsupported")
+    ));
+}
+
+#[test]
+fn control_message_encoding() {
+    assert_eq!(encode_set_torch(true), [18, 1]);
+    assert_eq!(encode_set_torch(false), [18, 0]);
+    assert_eq!(encode_zoom_in(), [19]);
+    assert_eq!(encode_zoom_out(), [20]);
+}

@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use cambridge_core::{AppConfig, CamBridgeError, CaptureSession, DecoderBackend, Result};
-use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb, list_cameras};
+use cambridge_scrcpy::{
+    AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb, list_audio_output_devices,
+    list_cameras,
+};
 use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -45,11 +48,15 @@ struct Args {
     #[arg(long)]
     torch: bool,
     #[arg(long)]
+    audio: bool,
+    #[arg(long)]
     high_speed: bool,
     #[arg(long)]
     list_devices: bool,
     #[arg(long)]
     list_cameras: bool,
+    #[arg(long)]
+    list_audio_devices: bool,
 }
 
 fn main() -> Result<()> {
@@ -67,12 +74,21 @@ fn main() -> Result<()> {
         height: args.height,
         fps: args.fps,
         bitrate: args.bitrate,
+        audio: args.audio,
         decoder_backend: args.decoder.into(),
         camera_zoom: args.zoom,
         camera_torch: args.torch,
         camera_high_speed: args.high_speed,
         ..AppConfig::default()
     };
+    if args.list_audio_devices {
+        for dev in list_audio_output_devices()? {
+            println!("{}  [{}]", dev.display_label(), dev.id);
+        }
+        if !args.list_devices && !args.list_cameras {
+            return Ok(());
+        }
+    }
     if args.list_devices {
         for device in AdbClient::new(find_adb(&config)?).list_devices()? {
             println!("{}  {:?}", device.display_label(), device.state);

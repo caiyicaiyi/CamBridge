@@ -1,8 +1,8 @@
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, BufReader, ErrorKind, Read};
-use std::net::{Ipv4Addr, TcpStream};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,17 @@ use cambridge_core::{
 };
 
 use crate::adb::{AdbClient, AdbTunnel, TunnelMode, check_cancel};
+use crate::audio::{AudioControls, WasapiOutput};
 use crate::decoder::{ActiveDecoder, DecoderControl, FfmpegPipeDecoder};
 use crate::mf_decoder::MediaFoundationDecoder;
-use crate::protocol::{CODEC_ID_H264, DemuxEvent, H264ConfigMerger, ScrcpyVideoDemuxer};
+use crate::protocol::{
+    AudioHandshake, CODEC_ID_H264, DemuxEvent, H264ConfigMerger, ScrcpyAudioDemuxer,
+    ScrcpyVideoDemuxer, encode_set_torch, encode_zoom_in, encode_zoom_out,
+};
 use crate::{ScrcpyServerProcess, ToolPaths, tools::discover_tools_cancellable};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 pub struct CaptureOptions {
@@ -28,6 +33,10 @@ pub struct CaptureOptions {
     pub fps: u32,
     pub bitrate: u32,
     pub codec: String,
+    pub audio: bool,
+    pub audio_output_device: Option<String>,
+    pub audio_gain: f32,
+    pub audio_muted: bool,
     pub decoder_backend: DecoderBackend,
     pub hardware_decode: bool,
     pub camera_zoom: f32,
@@ -51,6 +60,10 @@ impl CaptureOptions {
             fps: cfg.fps,
             bitrate: cfg.bitrate,
             codec: cfg.codec.clone(),
+            audio: cfg.audio,
+            audio_output_device: cfg.audio_output_device.clone(),
+            audio_gain: cfg.audio_gain,
+            audio_muted: cfg.audio_muted,
             decoder_backend: cfg.decoder_backend,
             hardware_decode: cfg.hardware_decode,
             camera_zoom: cfg.camera_zoom,
@@ -59,6 +72,41 @@ impl CaptureOptions {
             tool_paths: discover_tools_cancellable(cfg, cancel)?,
         })
     }
+}
+
+fn connect_secondary(
+    tunnel: &AdbTunnel,
+    server: &mut ScrcpyServerProcess,
+    cancel: &AtomicBool,
+    name: &str,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        check_cancel(Some(cancel))?;
+        server.check_running()?;
+        match &tunnel.mode {
+            TunnelMode::Reverse(listener) => match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            },
+            TunnelMode::Forward(port) => {
+                // Only the first socket (video) receives a dummy byte in forward mode.
+                let address = (Ipv4Addr::LOCALHOST, *port).into();
+                if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100))
+                {
+                    return Ok(stream);
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    Err(server.diagnostics.error().unwrap_or_else(|| {
+        CamBridgeError::Adb(format!("timed out waiting for scrcpy {name} socket"))
+    }))
 }
 
 fn connect(
@@ -213,9 +261,118 @@ fn create_decoder(opts: &CaptureOptions, width: u32, height: u32) -> Result<Acti
     }
 }
 
+struct AudioSocket<F> {
+    stream: TcpStream,
+    stopped: F,
+    deadline: Option<Instant>,
+}
+
+impl<F: Fn() -> bool> AudioSocket<F> {
+    fn new(stream: TcpStream, stopped: F, deadline: Option<Instant>) -> io::Result<Self> {
+        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+        Ok(Self {
+            stream,
+            stopped,
+            deadline,
+        })
+    }
+}
+
+impl<F: Fn() -> bool> Read for AudioSocket<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !(self.stopped)() {
+            if let Some(deadline) = self.deadline
+                && Instant::now() >= deadline
+            {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.stream.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn run_audio_worker(
+    stream: TcpStream,
+    stopped: Arc<DecoderControl>,
+    output_device: Option<String>,
+    controls: Arc<AudioControls>,
+) {
+    let stop_flag = stopped.clone();
+    let Ok(socket) = AudioSocket::new(
+        stream,
+        move || stop_flag.is_stopped(),
+        Some(Instant::now() + TIMEOUT),
+    ) else {
+        tracing::warn!("failed to configure scrcpy audio socket timeout");
+        return;
+    };
+    let mut demux = ScrcpyAudioDemuxer::new(BufReader::new(socket));
+    match demux.handshake() {
+        Ok(AudioHandshake::Raw) => {}
+        Ok(AudioHandshake::Disabled) => {
+            tracing::warn!("scrcpy audio stream disabled on device; continuing video only");
+            return;
+        }
+        Ok(AudioHandshake::ConfigError) => {
+            tracing::warn!("scrcpy audio configuration error on device; continuing video only");
+            return;
+        }
+        Err(e) => {
+            if !stopped.is_stopped() {
+                tracing::warn!("scrcpy audio handshake failed ({e}); continuing video only");
+            }
+            return;
+        }
+    }
+
+    let mut output = match WasapiOutput::open(output_device.as_deref(), controls) {
+        Ok(out) => out,
+        Err(e) => {
+            tracing::warn!("failed to open WASAPI audio output ({e}); continuing video only");
+            return;
+        }
+    };
+
+    // Clear the handshake deadline so quiet microphone periods never time out.
+    demux.reader_mut().get_mut().deadline = None;
+    while !stopped.is_stopped() {
+        match demux.next_packet() {
+            Ok(Some(packet)) => {
+                if packet.is_config {
+                    continue;
+                }
+                if let Err(e) = output.write_pcm(&packet.data) {
+                    if !stopped.is_stopped() {
+                        tracing::warn!(
+                            "WASAPI playback error ({e}); stopping audio thread cleanly"
+                        );
+                    }
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if !stopped.is_stopped() {
+                    tracing::warn!("scrcpy audio stream closed ({e}); continuing video only");
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub struct ScrcpyCaptureSession {
     control: Arc<DecoderControl>,
+    control_socket: Arc<Mutex<Option<TcpStream>>>,
+    audio_controls: Arc<AudioControls>,
     worker: Option<JoinHandle<()>>,
+    audio_worker: Option<JoinHandle<()>>,
     pool: Arc<Nv12BufferPool>,
     frames: Arc<BoundedFrameQueue<Nv12Frame>>,
     stats: Arc<PipelineStats>,
@@ -247,8 +404,19 @@ impl ScrcpyCaptureSession {
         check_cancel(Some(&cancel))?;
         let mut server =
             ScrcpyServerProcess::spawn(&adb, &serial, &opts, scid, tunnel.is_forward(), &remote)?;
-        let socket = connect(&tunnel, &mut server, &cancel)?;
-        let mut handshake = VideoSocket::new(socket, || cancel.load(Ordering::Acquire))?;
+        // DesktopConnection.open() accepts video -> audio (optional) -> control
+        // before sending the video device metadata and session header.
+        let video_socket = connect(&tunnel, &mut server, &cancel)?;
+        let audio_socket = if opts.audio {
+            Some(connect_secondary(&tunnel, &mut server, &cancel, "audio")?)
+        } else {
+            None
+        };
+        let control_stream = connect_secondary(&tunnel, &mut server, &cancel, "control")?;
+        let _ = control_stream.set_nodelay(true);
+        let _ = control_stream.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
+
+        let mut handshake = VideoSocket::new(video_socket, || cancel.load(Ordering::Acquire))?;
         handshake.deadline = Some(Instant::now() + TIMEOUT);
         let info = ScrcpyVideoDemuxer::new(&mut handshake)
             .handshake(tunnel.is_forward())
@@ -276,9 +444,25 @@ impl ScrcpyCaptureSession {
             backend = decoder_backend,
             width = info.width,
             height = info.height,
+            audio = opts.audio,
             "selected H.264 decoder backend"
         );
         let control = decoder.control().clone();
+        let control_socket = Arc::new(Mutex::new(Some(control_stream)));
+        let audio_controls = Arc::new(AudioControls::new(opts.audio_gain, opts.audio_muted));
+        let audio_worker = if let Some(stream) = audio_socket {
+            let stopped = control.clone();
+            let output_device = opts.audio_output_device.clone();
+            let ac = audio_controls.clone();
+            Some(
+                thread::Builder::new()
+                    .name("scrcpy-audio".into())
+                    .spawn(move || run_audio_worker(stream, stopped, output_device, ac))?,
+            )
+        } else {
+            None
+        };
+
         let stopped = control.clone();
         let video = VideoSocket::new(handshake.stream, move || stopped.is_stopped())?;
         let demux = ScrcpyVideoDemuxer::new(BufReader::new(video));
@@ -304,7 +488,10 @@ impl ScrcpyCaptureSession {
             })?;
         Ok(Self {
             control,
+            control_socket,
+            audio_controls,
             worker: Some(worker),
+            audio_worker,
             pool,
             frames,
             stats,
@@ -313,6 +500,25 @@ impl ScrcpyCaptureSession {
             error,
             failure,
         })
+    }
+
+    fn send_control(&self, bytes: &[u8]) -> Result<()> {
+        let mut guard = self
+            .control_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(stream) = guard.as_mut() else {
+            return Err(CamBridgeError::DeviceUnavailable(
+                "scrcpy control socket closed".into(),
+            ));
+        };
+        stream.write_all(bytes)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    pub fn audio_controls(&self) -> Arc<AudioControls> {
+        self.audio_controls.clone()
     }
 
     pub fn recycle_frame(&self, frame: Nv12Frame) {
@@ -374,12 +580,45 @@ impl CaptureSession for ScrcpyCaptureSession {
         self.active_decoder_name()
     }
 
+    fn set_torch(&self, enabled: bool) -> Result<()> {
+        self.send_control(&encode_set_torch(enabled))
+    }
+
+    fn zoom_in(&self) -> Result<()> {
+        self.send_control(&encode_zoom_in())
+    }
+
+    fn zoom_out(&self) -> Result<()> {
+        self.send_control(&encode_zoom_out())
+    }
+
+    fn set_audio_gain(&self, gain: f32) {
+        self.audio_controls.set_gain(gain);
+    }
+
+    fn set_audio_muted(&self, muted: bool) {
+        self.audio_controls.set_muted(muted);
+    }
+
     fn stop(&mut self) {
         self.control.cancel();
+        if let Some(stream) = self
+            .control_socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
             tracing::error!("capture worker panicked");
+        }
+        if let Some(audio_worker) = self.audio_worker.take()
+            && audio_worker.join().is_err()
+        {
+            tracing::error!("audio worker panicked");
         }
         self.frames.clear();
         self.pool.clear();
