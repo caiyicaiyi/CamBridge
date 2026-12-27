@@ -14,7 +14,7 @@ fn main() {
     let root = String::from_utf8(output.stdout).expect("UTF-8 rustc sysroot");
     let libs = Path::new(root.trim()).join("lib/rustlib");
     // Keep gnullvm's CRT ahead of GNU's. The latter supplies additional
-    // Windows import libraries used by the OpenGL renderer and tray menu.
+    // Windows import libraries (shell32, gdi32, advapi32, comctl32, dwmapi, ole32, uxtheme).
     let gnu = target.replace("-windows-gnullvm", "-windows-gnu");
     for triple in [target, gnu] {
         let path = libs.join(triple).join("lib/self-contained");
