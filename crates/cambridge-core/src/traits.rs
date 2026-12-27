@@ -21,5 +21,8 @@ pub trait VideoDecoder: Send {
 pub trait CaptureSession: Send {
     fn next_frame(&mut self, timeout: std::time::Duration) -> Result<Option<Nv12Frame>>;
     fn recycle_frame(&self, _frame: Nv12Frame) {}
+    fn decoder_name(&self) -> &'static str {
+        "unknown"
+    }
     fn stop(&mut self);
 }

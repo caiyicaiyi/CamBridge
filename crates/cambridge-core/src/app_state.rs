@@ -57,7 +57,7 @@ impl PipelineState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Start,
@@ -148,6 +148,8 @@ pub struct AppStatus {
     pub stats: PipelineStatsSnapshot,
     pub config: AppConfig,
     pub vcam_installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_decoder: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

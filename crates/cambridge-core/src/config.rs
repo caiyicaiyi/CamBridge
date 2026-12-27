@@ -69,7 +69,7 @@ pub struct TransformConfig {
     pub scale_mode: ScaleMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Optional preferred Android device serial (None = auto-select first online device).
     #[serde(default)]
@@ -105,6 +105,18 @@ pub struct AppConfig {
     /// Opt-in D3D11VA hardware H.264 decode for FFmpeg fallback (default false keeps laptop dGPUs asleep).
     #[serde(default)]
     pub hardware_decode: bool,
+    /// Camera2 zoom factor (1.0 = default; wide lenses may support 0.65..=10.0).
+    #[serde(default = "default_camera_zoom")]
+    pub camera_zoom: f32,
+    /// Enable phone camera flash/torch while streaming.
+    #[serde(default)]
+    pub camera_torch: bool,
+    /// Enable Camera2 high-speed capture mode (for 60/120fps on supported lenses).
+    #[serde(default)]
+    pub camera_high_speed: bool,
+    /// Last connected wireless ADB address (`ip:port`).
+    #[serde(default)]
+    pub wireless_address: Option<String>,
     #[serde(default)]
     pub transform: TransformConfig,
     /// Optional explicit tool paths (discovered automatically when None).
@@ -152,6 +164,10 @@ fn default_minimize_to_tray() -> bool {
     true
 }
 
+fn default_camera_zoom() -> f32 {
+    1.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -170,6 +186,10 @@ impl Default for AppConfig {
             launch_on_startup: false,
             decoder_backend: DecoderBackend::Auto,
             hardware_decode: false,
+            camera_zoom: default_camera_zoom(),
+            camera_torch: false,
+            camera_high_speed: false,
+            wireless_address: None,
             transform: TransformConfig::default(),
             adb_path: None,
             scrcpy_server_path: None,
@@ -224,6 +244,12 @@ impl AppConfig {
             return Err(CamBridgeError::InvalidConfig(
                 "camera_id must not be empty".to_string(),
             ));
+        }
+        if !self.camera_zoom.is_finite() || !(0.5..=20.0).contains(&self.camera_zoom) {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "camera_zoom {} out of supported range 0.5..=20.0",
+                self.camera_zoom
+            )));
         }
         Ok(())
     }

@@ -192,6 +192,7 @@ impl BridgeEngine {
             stats: self.stats(),
             config: self.config(),
             vcam_installed: is_obs_virtual_camera_installed(),
+            active_decoder: None,
         }
     }
 
