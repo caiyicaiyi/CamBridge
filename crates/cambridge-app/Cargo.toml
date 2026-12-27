@@ -1,0 +1,22 @@
+[package]
+name = "cambridge-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cambridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cambridge-core.workspace = true
+cambridge-scrcpy.workspace = true
+cambridge-vcam.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true

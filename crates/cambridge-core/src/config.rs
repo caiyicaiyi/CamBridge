@@ -1,0 +1,271 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CamBridgeError, Result};
+use crate::frame::Resolution;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl Rotation {
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    pub fn next_cw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleMode {
+    /// Preserve source aspect ratio with letterbox/pillarbox black bars.
+    #[default]
+    Fit,
+    /// Preserve source aspect ratio and center-crop to fill output.
+    Fill,
+    /// Stretch to exact output dimensions.
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TransformConfig {
+    #[serde(default)]
+    pub mirror_horizontal: bool,
+    #[serde(default)]
+    pub rotation: Rotation,
+    #[serde(default)]
+    pub scale_mode: ScaleMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    /// Optional preferred Android device serial (None = auto-select first online device).
+    #[serde(default)]
+    pub device_serial: Option<String>,
+    /// Camera2 camera ID (string in Android CameraManager, default "0").
+    #[serde(default = "default_camera_id")]
+    pub camera_id: String,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_bitrate")]
+    pub bitrate: u32,
+    #[serde(default = "default_codec")]
+    pub codec: String,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+    #[serde(default = "default_auto_start_on_launch")]
+    pub auto_start_on_launch: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    #[serde(default)]
+    pub transform: TransformConfig,
+    /// Optional explicit tool paths (discovered automatically when None).
+    #[serde(default)]
+    pub adb_path: Option<PathBuf>,
+    #[serde(default)]
+    pub scrcpy_server_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<PathBuf>,
+}
+
+fn default_camera_id() -> String {
+    "0".to_string()
+}
+
+fn default_width() -> u32 {
+    1920
+}
+
+fn default_height() -> u32 {
+    1080
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+fn default_bitrate() -> u32 {
+    16_000_000
+}
+
+fn default_codec() -> String {
+    "h264".to_string()
+}
+
+fn default_auto_reconnect() -> bool {
+    true
+}
+
+fn default_auto_start_on_launch() -> bool {
+    true
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            device_serial: None,
+            camera_id: default_camera_id(),
+            width: default_width(),
+            height: default_height(),
+            fps: default_fps(),
+            bitrate: default_bitrate(),
+            codec: default_codec(),
+            audio: false,
+            preview: false,
+            auto_reconnect: default_auto_reconnect(),
+            auto_start_on_launch: default_auto_start_on_launch(),
+            minimize_to_tray: default_minimize_to_tray(),
+            launch_on_startup: false,
+            transform: TransformConfig::default(),
+            adb_path: None,
+            scrcpy_server_path: None,
+            ffmpeg_path: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn resolution(&self) -> Resolution {
+        Resolution::new(self.width, self.height)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.width < 16
+            || self.height < 16
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "resolution {}x{} must have even dimensions >= 16",
+                self.width, self.height
+            )));
+        }
+        if self.fps == 0 || self.fps > 240 {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "fps {} out of supported range 1..=240",
+                self.fps
+            )));
+        }
+        if self.bitrate < 500_000 {
+            return Err(CamBridgeError::InvalidConfig(format!(
+                "bitrate {} is too low (minimum 500000 bps)",
+                self.bitrate
+            )));
+        }
+        if self.camera_id.trim().is_empty() {
+            return Err(CamBridgeError::InvalidConfig(
+                "camera_id must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            PathBuf::from(appdata).join("CamBridge").join("config.toml")
+        } else {
+            PathBuf::from("cambridge.toml")
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&text)
+            .map_err(|e| CamBridgeError::InvalidConfig(format!("failed to parse TOML: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| CamBridgeError::InvalidConfig(format!("failed to serialize TOML: {e}")))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_matches_spec() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.camera_id, "0");
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.bitrate, 16_000_000);
+        assert_eq!(cfg.codec, "h264");
+        assert!(!cfg.audio);
+        assert!(!cfg.preview);
+        assert!(cfg.auto_reconnect);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn config_roundtrip_toml() {
+        let cfg = AppConfig {
+            camera_id: "1".to_string(),
+            transform: TransformConfig {
+                mirror_horizontal: true,
+                rotation: Rotation::Deg90,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(cfg, parsed);
+    }
+
+    #[test]
+    fn invalid_odd_resolution_rejected() {
+        let cfg = AppConfig {
+            width: 1921,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+}

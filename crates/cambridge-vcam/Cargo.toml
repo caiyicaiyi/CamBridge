@@ -1,0 +1,12 @@
+[package]
+name = "cambridge-vcam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cambridge-core.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true
