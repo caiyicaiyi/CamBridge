@@ -441,6 +441,78 @@ impl Drop for FfmpegPipeDecoder {
     }
 }
 
+pub(crate) enum ActiveDecoder {
+    MediaFoundation(crate::mf_decoder::MediaFoundationDecoder),
+    Ffmpeg(FfmpegPipeDecoder),
+}
+
+impl ActiveDecoder {
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self {
+            Self::MediaFoundation(_) => "media_foundation",
+            Self::Ffmpeg(_) => "ffmpeg",
+        }
+    }
+
+    pub(crate) fn control(&self) -> &Arc<DecoderControl> {
+        match self {
+            Self::MediaFoundation(d) => &d.control,
+            Self::Ffmpeg(d) => &d.control,
+        }
+    }
+
+    pub(crate) fn pool(&self) -> Arc<Nv12BufferPool> {
+        match self {
+            Self::MediaFoundation(d) => d.pool(),
+            Self::Ffmpeg(d) => d.pool(),
+        }
+    }
+
+    pub(crate) fn frames(&self) -> &Arc<BoundedFrameQueue<Nv12Frame>> {
+        match self {
+            Self::MediaFoundation(d) => &d.frames,
+            Self::Ffmpeg(d) => &d.frames,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &Arc<PipelineStats> {
+        match self {
+            Self::MediaFoundation(d) => &d.stats,
+            Self::Ffmpeg(d) => &d.stats,
+        }
+    }
+}
+
+impl VideoDecoder for ActiveDecoder {
+    fn reconfigure(&mut self, width: u32, height: u32) -> Result<()> {
+        match self {
+            Self::MediaFoundation(d) => d.reconfigure(width, height),
+            Self::Ffmpeg(d) => d.reconfigure(width, height),
+        }
+    }
+
+    fn push_packet(&mut self, data: &[u8], pts_us: Option<u64>, is_keyframe: bool) -> Result<()> {
+        match self {
+            Self::MediaFoundation(d) => d.push_packet(data, pts_us, is_keyframe),
+            Self::Ffmpeg(d) => d.push_packet(data, pts_us, is_keyframe),
+        }
+    }
+
+    fn recv_frame(&mut self, timeout: Duration) -> Result<Option<Nv12Frame>> {
+        match self {
+            Self::MediaFoundation(d) => d.recv_frame(timeout),
+            Self::Ffmpeg(d) => d.recv_frame(timeout),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::MediaFoundation(d) => d.shutdown(),
+            Self::Ffmpeg(d) => d.shutdown(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

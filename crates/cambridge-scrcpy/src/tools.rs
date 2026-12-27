@@ -4,7 +4,7 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use cambridge_core::{AppConfig, CamBridgeError, Result};
+use cambridge_core::{AppConfig, CamBridgeError, DecoderBackend, Result};
 
 #[derive(Debug, Clone)]
 pub struct ToolPaths {
@@ -135,11 +135,17 @@ pub(crate) fn discover_tools_cancellable(
 ) -> Result<ToolPaths> {
     let adb = find_adb(cfg)?;
     let scrcpy_server = find_scrcpy_server(cfg)?;
+    let ffmpeg = match cfg.decoder_backend {
+        DecoderBackend::Ffmpeg => find_ffmpeg(cfg)?,
+        DecoderBackend::Auto | DecoderBackend::MediaFoundation => {
+            find_ffmpeg(cfg).unwrap_or_default()
+        }
+    };
     Ok(ToolPaths {
         adb,
         scrcpy_version: detect_version_cancellable(&scrcpy_server, cancel),
         scrcpy_server,
-        ffmpeg: find_ffmpeg(cfg)?,
+        ffmpeg,
     })
 }
 

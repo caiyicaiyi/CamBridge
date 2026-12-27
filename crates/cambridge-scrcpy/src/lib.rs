@@ -3,6 +3,7 @@
 pub mod adb;
 pub mod capture;
 pub mod decoder;
+pub mod mf_decoder;
 pub mod protocol;
 pub mod server;
 pub mod tools;
@@ -10,5 +11,6 @@ pub mod tools;
 pub use adb::{AdbClient, AdbTunnel};
 pub use capture::{CaptureOptions, ScrcpyCaptureSession};
 pub use decoder::FfmpegPipeDecoder;
+pub use mf_decoder::MediaFoundationDecoder;
 pub use server::{ScrcpyServerProcess, list_cameras};
 pub use tools::{ToolPaths, discover_tools, find_adb, find_ffmpeg, find_scrcpy_server};

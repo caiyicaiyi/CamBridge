@@ -1,8 +1,25 @@
 use std::time::{Duration, Instant};
 
-use cambridge_core::{AppConfig, CamBridgeError, CaptureSession, Result};
+use cambridge_core::{AppConfig, CamBridgeError, CaptureSession, DecoderBackend, Result};
 use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb, list_cameras};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DecoderArg {
+    Auto,
+    Mf,
+    Ffmpeg,
+}
+
+impl From<DecoderArg> for DecoderBackend {
+    fn from(value: DecoderArg) -> Self {
+        match value {
+            DecoderArg::Auto => DecoderBackend::Auto,
+            DecoderArg::Mf => DecoderBackend::MediaFoundation,
+            DecoderArg::Ffmpeg => DecoderBackend::Ffmpeg,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(about = "Probe Android Camera2 over ADB without displaying or saving frames")]
@@ -21,6 +38,8 @@ struct Args {
     bitrate: u32,
     #[arg(long, default_value_t = 10)]
     seconds: u64,
+    #[arg(long, value_enum, default_value_t = DecoderArg::Auto)]
+    decoder: DecoderArg,
     #[arg(long)]
     list_devices: bool,
     #[arg(long)]
@@ -42,6 +61,7 @@ fn main() -> Result<()> {
         height: args.height,
         fps: args.fps,
         bitrate: args.bitrate,
+        decoder_backend: args.decoder.into(),
         ..AppConfig::default()
     };
     if args.list_devices {
@@ -73,7 +93,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut session = ScrcpyCaptureSession::start(options)?;
-    println!("Connected to {}", session.device_name());
+    println!(
+        "Connected to {} (decoder={})",
+        session.device_name(),
+        session.decoder_backend()
+    );
     let stats = session.stats();
     let start = Instant::now();
     let duration = Duration::from_secs(args.seconds);
