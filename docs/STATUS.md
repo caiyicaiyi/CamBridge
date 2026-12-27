@@ -1,7 +1,7 @@
 # CamBridge Project Status (`STATUS.md`)
 
 **Last Updated**: 2026-12-27
-**Current Phase**: Phase 1 — Workspace Scaffolding & Shared Core Foundation
+**Current Phase**: Phase 3 — End-to-End Pipeline, IPC, CLI & GUI Integration
 **Orca Run ID**: `run_b64996b474aa`
 **Coordinator Branch**: `caiyi/CamBridge`
 
@@ -16,9 +16,9 @@
 - [x] Environment & hardware audit
 - [x] Orca Orchestration Run created (`run_b64996b474aa`)
 - [x] Upstream source verification for OBS Studio 33.0.3 SHM protocol & scrcpy v5.2 wire protocol
-- [ ] Workspace root, `cambridge-core`, and documentation committed
-- [ ] PoC A (`cambridge-vcam`) implemented & hardware-verified via FFmpeg/FFplay
-- [ ] PoC B (`cambridge-scrcpy`) implemented & hardware-verified on Redmi phone
+- [x] Workspace root, `cambridge-core`, and documentation committed (`aeca967`)
+- [x] PoC A (`cambridge-vcam`) implemented & hardware-verified via FFmpeg DirectShow (`e138604`, merged)
+- [x] PoC B (`cambridge-scrcpy`) implemented & hardware-verified on Redmi phone (`af3811b` + `6b40737`, merged)
 - [ ] End-to-end headless pipeline integrated & verified
 - [ ] GUI, System Tray, CLI, Single-Instance IPC implemented & integrated
 - [ ] Independent Codex code & safety review completed
@@ -27,7 +27,8 @@
 ## Active Workers
 | Task | Worker / Branch | Agent & Model | Status |
 |---|---|---|---|
-| — | None dispatched yet | — | Scaffolding foundation first |
+| PoC A (`task_a83e59638d85`) | `ctx_721454e711b1` / `feature-virtual-camera` | Codex `gpt-6.3-astra` (`high`) | Merged & Hardware Verified |
+| PoC B (`task_6e4383241f42` / `task_8d65f9039b64`) | `ctx_9a079907a3c2` / `feature-scrcpy-client` | Codex `gpt-6.3-astra` (`xhigh`) | Merged & Hardware Verified |
 
 ## Known Notes / Risks
 - Currently `obs64.exe` and `scrcpy.exe` are running on the host (the user's legacy workaround). Before live hardware PoC verification, we will cleanly close them if they hold `OBSVirtualCamVideo` or phone `camera-id=0`, without touching any OBS configuration.

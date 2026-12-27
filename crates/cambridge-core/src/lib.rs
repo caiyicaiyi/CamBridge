@@ -1,3 +1,4 @@
+pub mod app_state;
 pub mod config;
 pub mod device;
 pub mod error;
@@ -5,6 +6,9 @@ pub mod frame;
 pub mod stats;
 pub mod traits;
 
+pub use app_state::{
+    AppStatus, IpcCommand, IpcResponse, LogBuffer, LogEntry, LogLevel, PipelineState,
+};
 pub use config::{AppConfig, Rotation, ScaleMode, TransformConfig};
 pub use device::{AndroidDevice, CameraFacing, CameraInfo, CameraSize, DeviceState};
 pub use error::{CamBridgeError, Result};
