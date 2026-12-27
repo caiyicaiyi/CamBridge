@@ -7,12 +7,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cambridge_core::{
-    AppConfig, BoundedFrameQueue, CamBridgeError, CaptureSession, Nv12BufferPool, Nv12Frame,
-    PipelineStats, Result, VideoDecoder,
+    AppConfig, BoundedFrameQueue, CamBridgeError, CaptureSession, DecoderBackend, Nv12BufferPool,
+    Nv12Frame, PipelineStats, Result, VideoDecoder,
 };
 
 use crate::adb::{AdbClient, AdbTunnel, TunnelMode, check_cancel};
-use crate::decoder::{DecoderControl, FfmpegPipeDecoder};
+use crate::decoder::{ActiveDecoder, DecoderControl, FfmpegPipeDecoder};
+use crate::mf_decoder::MediaFoundationDecoder;
 use crate::protocol::{CODEC_ID_H264, DemuxEvent, H264ConfigMerger, ScrcpyVideoDemuxer};
 use crate::{ScrcpyServerProcess, ToolPaths, tools::discover_tools_cancellable};
 
@@ -27,6 +28,7 @@ pub struct CaptureOptions {
     pub fps: u32,
     pub bitrate: u32,
     pub codec: String,
+    pub decoder_backend: DecoderBackend,
     pub hardware_decode: bool,
     pub tool_paths: ToolPaths,
 }
@@ -46,6 +48,7 @@ impl CaptureOptions {
             fps: cfg.fps,
             bitrate: cfg.bitrate,
             codec: cfg.codec.clone(),
+            decoder_backend: cfg.decoder_backend,
             hardware_decode: cfg.hardware_decode,
             tool_paths: discover_tools_cancellable(cfg, cancel)?,
         })
@@ -133,7 +136,7 @@ impl<F: Fn() -> bool> Read for VideoSocket<F> {
     }
 }
 
-fn pump(mut demux: ScrcpyVideoDemuxer<impl Read>, decoder: &mut FfmpegPipeDecoder) -> Result<()> {
+fn pump(mut demux: ScrcpyVideoDemuxer<impl Read>, decoder: &mut ActiveDecoder) -> Result<()> {
     let mut merger = H264ConfigMerger::default();
     while let Some(event) = demux.next_event()? {
         match event {
@@ -143,7 +146,7 @@ fn pump(mut demux: ScrcpyVideoDemuxer<impl Read>, decoder: &mut FfmpegPipeDecode
             }
             DemuxEvent::Packet(packet) => {
                 decoder
-                    .stats
+                    .stats()
                     .packets_received
                     .fetch_add(1, Ordering::Relaxed);
                 let (pts, key) = (packet.pts_us, packet.is_keyframe);
@@ -158,6 +161,52 @@ fn pump(mut demux: ScrcpyVideoDemuxer<impl Read>, decoder: &mut FfmpegPipeDecode
     ))
 }
 
+fn create_decoder(opts: &CaptureOptions, width: u32, height: u32) -> Result<ActiveDecoder> {
+    let ffmpeg_available =
+        !opts.tool_paths.ffmpeg.as_os_str().is_empty() && opts.tool_paths.ffmpeg.is_file();
+    match opts.decoder_backend {
+        DecoderBackend::MediaFoundation => Ok(ActiveDecoder::MediaFoundation(
+            MediaFoundationDecoder::new(width, height)?,
+        )),
+        DecoderBackend::Auto => match MediaFoundationDecoder::new(width, height) {
+            Ok(mf) => Ok(ActiveDecoder::MediaFoundation(mf)),
+            Err(mf_err) => {
+                if ffmpeg_available {
+                    tracing::warn!(
+                        "Media Foundation H.264 decoder unavailable ({mf_err}); falling back to FFmpeg"
+                    );
+                    Ok(ActiveDecoder::Ffmpeg(
+                        FfmpegPipeDecoder::new_with_hardware_decode(
+                            &opts.tool_paths.ffmpeg,
+                            width,
+                            height,
+                            opts.hardware_decode,
+                        )?,
+                    ))
+                } else {
+                    Err(mf_err)
+                }
+            }
+        },
+        DecoderBackend::Ffmpeg => {
+            if !ffmpeg_available {
+                return Err(CamBridgeError::ToolNotFound {
+                    tool: "ffmpeg.exe".into(),
+                    hint: "Set FFMPEG to the full file path or add its directory to PATH".into(),
+                });
+            }
+            Ok(ActiveDecoder::Ffmpeg(
+                FfmpegPipeDecoder::new_with_hardware_decode(
+                    &opts.tool_paths.ffmpeg,
+                    width,
+                    height,
+                    opts.hardware_decode,
+                )?,
+            ))
+        }
+    }
+}
+
 pub struct ScrcpyCaptureSession {
     control: Arc<DecoderControl>,
     worker: Option<JoinHandle<()>>,
@@ -165,6 +214,7 @@ pub struct ScrcpyCaptureSession {
     frames: Arc<BoundedFrameQueue<Nv12Frame>>,
     stats: Arc<PipelineStats>,
     device_name: String,
+    decoder_backend: &'static str,
     error: Arc<OnceLock<String>>,
     failure: crossbeam_channel::Receiver<CamBridgeError>,
 }
@@ -214,19 +264,21 @@ impl ScrcpyCaptureSession {
                 info.codec_id
             )));
         }
-        let mut decoder = FfmpegPipeDecoder::new_with_hardware_decode(
-            &tools.ffmpeg,
-            info.width,
-            info.height,
-            opts.hardware_decode,
-        )?;
-        let control = decoder.control.clone();
+        let mut decoder = create_decoder(&opts, info.width, info.height)?;
+        let decoder_backend = decoder.backend_name();
+        tracing::info!(
+            backend = decoder_backend,
+            width = info.width,
+            height = info.height,
+            "selected H.264 decoder backend"
+        );
+        let control = decoder.control().clone();
         let stopped = control.clone();
         let video = VideoSocket::new(handshake.stream, move || stopped.is_stopped())?;
         let demux = ScrcpyVideoDemuxer::new(BufReader::new(video));
         let pool = decoder.pool();
-        let frames = decoder.frames.clone();
-        let stats = decoder.stats.clone();
+        let frames = decoder.frames().clone();
+        let stats = decoder.stats().clone();
         let error = Arc::new(OnceLock::new());
         let last_error = error.clone();
         let (tx, failure) = crossbeam_channel::bounded(1);
@@ -234,7 +286,7 @@ impl ScrcpyCaptureSession {
             .name("scrcpy-video".into())
             .spawn(move || {
                 if let Err(e) = pump(demux, &mut decoder)
-                    && !decoder.control.is_stopped()
+                    && !decoder.control().is_stopped()
                 {
                     let error = server.diagnostics.error().unwrap_or(e);
                     let _ = last_error.set(error.to_string());
@@ -251,6 +303,7 @@ impl ScrcpyCaptureSession {
             frames,
             stats,
             device_name: info.device_name,
+            decoder_backend,
             error,
             failure,
         })
@@ -270,6 +323,10 @@ impl ScrcpyCaptureSession {
 
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    pub fn decoder_backend(&self) -> &'static str {
+        self.decoder_backend
     }
 
     pub fn last_error(&self) -> Option<String> {
