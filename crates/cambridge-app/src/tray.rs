@@ -250,7 +250,7 @@ impl Desktop {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                         wake_window();
                     }
-                    IpcCommand::Status => continue,
+                    _ => continue,
                 }
                 ctx.request_repaint();
             }
