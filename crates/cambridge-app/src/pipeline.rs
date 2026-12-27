@@ -11,15 +11,18 @@ use std::{
 };
 
 use cambridge_core::{
-    AndroidDevice, AppConfig, AppStatus, CamBridgeError, CameraInfo, CaptureSession, LogBuffer,
-    Nv12Frame, PipelineState, PipelineStats, PipelineStatsSnapshot, Result, RgbaFrame,
-    TransformConfig, VirtualCameraSink,
+    AndroidDevice, AppConfig, AppStatus, AudioOutputDevice, CamBridgeError, CameraInfo,
+    CaptureSession, LogBuffer, Nv12Frame, PipelineState, PipelineStats, PipelineStatsSnapshot,
+    Result, RgbaFrame, TransformConfig, VirtualCameraSink,
 };
-use cambridge_scrcpy::{AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb};
+use cambridge_scrcpy::{
+    AdbClient, CaptureOptions, ScrcpyCaptureSession, find_adb, list_audio_output_devices,
+};
 use cambridge_vcam::{
     Nv12Processor, ObsVirtualCamera, is_obs_virtual_camera_installed, is_virtual_camera_busy,
     nv12_to_rgba_downscaled,
 };
+use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::diagnostics::camera_tools;
 
@@ -31,6 +34,17 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(66);
 const PREVIEW_LEASE_DURATION: Duration = Duration::from_secs(3);
+
+const LIVE_CONTROL_CAPACITY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LiveControl {
+    SetTorch(bool),
+    ZoomIn,
+    ZoomOut,
+    SetAudioGain(f32),
+    SetAudioMuted(bool),
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -53,11 +67,14 @@ struct Shared {
     preview_active: AtomicBool,
     preview_epoch: Instant,
     preview_lease_until_ms: AtomicU64,
+    control_tx: Sender<LiveControl>,
+    control_rx: Receiver<LiveControl>,
     stop: Arc<AtomicBool>,
 }
 
 impl BridgeEngine {
     pub fn new(config: AppConfig) -> Self {
+        let (control_tx, control_rx) = bounded(LIVE_CONTROL_CAPACITY);
         Self {
             shared: Arc::new(Shared {
                 transform: Mutex::new(config.transform),
@@ -70,6 +87,8 @@ impl BridgeEngine {
                 preview_active: AtomicBool::new(false),
                 preview_epoch: Instant::now(),
                 preview_lease_until_ms: AtomicU64::new(0),
+                control_tx,
+                control_rx,
                 stop: Arc::default(),
             }),
             worker: Mutex::default(),
@@ -161,6 +180,41 @@ impl BridgeEngine {
         let mut cfg = lock(&self.shared.config);
         cfg.transform = transform;
         *lock(&self.shared.transform) = transform;
+    }
+
+    pub fn set_torch_live(&self, enabled: bool) {
+        lock(&self.shared.config).camera_torch = enabled;
+        self.shared
+            .send_live_control(LiveControl::SetTorch(enabled));
+    }
+
+    pub fn zoom_in_live(&self) {
+        self.shared.send_live_control(LiveControl::ZoomIn);
+    }
+
+    pub fn zoom_out_live(&self) {
+        self.shared.send_live_control(LiveControl::ZoomOut);
+    }
+
+    pub fn set_audio_gain_live(&self, gain: f32) {
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        lock(&self.shared.config).audio_gain = clamped;
+        self.shared
+            .send_live_control(LiveControl::SetAudioGain(clamped));
+    }
+
+    pub fn set_audio_muted_live(&self, muted: bool) {
+        lock(&self.shared.config).audio_muted = muted;
+        self.shared
+            .send_live_control(LiveControl::SetAudioMuted(muted));
+    }
+
+    pub fn list_audio_outputs(&self) -> Result<Vec<AudioOutputDevice>> {
+        list_audio_output_devices()
     }
 
     /// Pass false whenever the window is hidden or minimized. The config toggle also gates preview.
@@ -339,9 +393,40 @@ impl Shared {
         Ok(())
     }
 
+    fn send_live_control(&self, ctrl: LiveControl) {
+        if self.control_tx.try_send(ctrl).is_err() {
+            self.logs.warn("实时控制队列已满，已忽略本次指令");
+        }
+    }
+
+    fn drain_live_controls(&self, session: &impl CaptureSession) {
+        while let Ok(ctrl) = self.control_rx.try_recv() {
+            match ctrl {
+                LiveControl::SetTorch(enabled) => {
+                    if let Err(e) = session.set_torch(enabled) {
+                        self.logs.warn(format!("切换补光灯失败：{e}"));
+                    }
+                }
+                LiveControl::ZoomIn => {
+                    if let Err(e) = session.zoom_in() {
+                        self.logs.warn(format!("放大变焦失败：{e}"));
+                    }
+                }
+                LiveControl::ZoomOut => {
+                    if let Err(e) = session.zoom_out() {
+                        self.logs.warn(format!("缩小变焦失败：{e}"));
+                    }
+                }
+                LiveControl::SetAudioGain(gain) => session.set_audio_gain(gain),
+                LiveControl::SetAudioMuted(muted) => session.set_audio_muted(muted),
+            }
+        }
+    }
+
     fn clear_live_data(&self) {
         *lock(&self.preview) = None;
         *lock(&self.active_decoder) = None;
+        while self.control_rx.try_recv().is_ok() {}
         self.stats.input_fps_milli.store(0, Relaxed);
         self.stats.output_fps_milli.store(0, Relaxed);
     }
@@ -472,10 +557,12 @@ impl Shared {
         let mut written = base.frames_written;
         let mut last_frame = Instant::now();
         while !self.stop.load(Acquire) {
+            self.drain_live_controls(session);
             let next = session.next_frame(POLL);
             if self.stop.load(Acquire) {
                 break;
             }
+            self.drain_live_controls(session);
             let input = source.snapshot();
             stats
                 .packets_received

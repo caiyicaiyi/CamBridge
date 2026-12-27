@@ -27,8 +27,8 @@ use cambridge_app::{
     ipc::IpcServer,
 };
 use cambridge_core::{
-    AndroidDevice, AppConfig, CameraInfo, DecoderBackend, DiagnosticsReport, IpcCommand,
-    IpcResponse, PipelineState, Rotation, ScaleMode, TransformConfig,
+    AndroidDevice, AppConfig, AudioOutputDevice, CameraInfo, DecoderBackend, DiagnosticsReport,
+    IpcCommand, IpcResponse, PipelineState, Rotation, ScaleMode, TransformConfig,
 };
 use crossbeam_channel::{Sender, bounded, select, unbounded};
 use tray_icon::{MouseButton, TrayIconEvent, menu::MenuEvent};
@@ -95,6 +95,25 @@ const DEFAULT_BITRATES: &[(u32, &str)] = &[
     (24_000_000, "24 Mbps"),
 ];
 const DEFAULT_ZOOMS: &[f32] = &[0.65, 1.0, 1.5, 2.0, 3.0, 5.0];
+const EXPOSURE_OPTIONS: &[(f32, &str)] = &[
+    (-1.5, "-1.5 EV"),
+    (-1.0, "-1.0 EV"),
+    (-0.5, "-0.5 EV"),
+    (0.0, "0.0 EV"),
+    (0.5, "+0.5 EV"),
+    (1.0, "+1.0 EV"),
+    (1.5, "+1.5 EV"),
+];
+const CONTRAST_OPTIONS: &[(f32, &str)] = &[
+    (0.8, "0.8x"),
+    (0.9, "0.9x"),
+    (1.0, "1.0x"),
+    (1.1, "1.1x"),
+    (1.2, "1.2x"),
+    (1.4, "1.4x"),
+];
+const AUDIO_GAIN_OPTIONS: &[(f32, &str)] =
+    &[(0.5, "50%"), (1.0, "100%"), (1.5, "150%"), (2.0, "200%")];
 
 // Button styles
 const BS_PUSHBUTTON: u32 = 0x0000;
@@ -120,6 +139,7 @@ enum UiEvent {
     ConfigApplied,
     DevicesReady(std::result::Result<Vec<AndroidDevice>, String>),
     CamerasReady(std::result::Result<Vec<CameraInfo>, String>),
+    AudioOutputsReady(std::result::Result<Vec<AudioOutputDevice>, String>),
     DiagnosticsReady(DiagnosticsReport),
     WirelessReady {
         action: WirelessAction,
@@ -167,16 +187,32 @@ struct Controls {
     btn_apply_reconnect: HWND,
 
     lbl_transform_hdr: HWND,
+    btn_zoom_out: HWND,
+    btn_zoom_in: HWND,
     chk_mirror: HWND,
     lbl_rotate: HWND,
     combo_rotate: HWND,
     lbl_scale_mode: HWND,
     combo_scale_mode: HWND,
+    lbl_exposure: HWND,
+    combo_exposure: HWND,
+    lbl_contrast: HWND,
+    combo_contrast: HWND,
 
     lbl_preview_hdr: HWND,
     chk_preview: HWND,
     preview: Option<PreviewWidget>,
     lbl_preview_hint: HWND,
+
+    lbl_audio_hdr: HWND,
+    lbl_audio_hint: HWND,
+    chk_audio: HWND,
+    lbl_audio_out: HWND,
+    combo_audio_out: HWND,
+    btn_refresh_audio: HWND,
+    lbl_audio_gain: HWND,
+    combo_audio_gain: HWND,
+    chk_audio_muted: HWND,
 
     // Tab 1
     btn_run_diag: HWND,
@@ -238,11 +274,17 @@ impl Controls {
             (ID_CHK_HIGH_SPEED, self.chk_high_speed),
             (ID_BTN_APPLY_RECONNECT, self.btn_apply_reconnect),
             (ID_LBL_TRANSFORM_HDR, self.lbl_transform_hdr),
+            (ID_BTN_ZOOM_OUT, self.btn_zoom_out),
+            (ID_BTN_ZOOM_IN, self.btn_zoom_in),
             (ID_CHK_MIRROR, self.chk_mirror),
             (ID_LBL_ROTATE, self.lbl_rotate),
             (ID_COMBO_ROTATE, self.combo_rotate),
             (ID_LBL_SCALE_MODE, self.lbl_scale_mode),
             (ID_COMBO_SCALE_MODE, self.combo_scale_mode),
+            (ID_LBL_EXPOSURE, self.lbl_exposure),
+            (ID_COMBO_EXPOSURE, self.combo_exposure),
+            (ID_LBL_CONTRAST, self.lbl_contrast),
+            (ID_COMBO_CONTRAST, self.combo_contrast),
             (ID_LBL_PREVIEW_HDR, self.lbl_preview_hdr),
             (ID_CHK_PREVIEW, self.chk_preview),
             (
@@ -250,6 +292,15 @@ impl Controls {
                 self.preview.as_ref().map_or(null_mut(), |p| p.hwnd),
             ),
             (ID_LBL_PREVIEW_HINT, self.lbl_preview_hint),
+            (ID_LBL_AUDIO_HDR, self.lbl_audio_hdr),
+            (ID_LBL_AUDIO_HINT, self.lbl_audio_hint),
+            (ID_CHK_AUDIO, self.chk_audio),
+            (ID_LBL_AUDIO_OUT, self.lbl_audio_out),
+            (ID_COMBO_AUDIO_OUT, self.combo_audio_out),
+            (ID_BTN_REFRESH_AUDIO, self.btn_refresh_audio),
+            (ID_LBL_AUDIO_GAIN, self.lbl_audio_gain),
+            (ID_COMBO_AUDIO_GAIN, self.combo_audio_gain),
+            (ID_CHK_AUDIO_MUTED, self.chk_audio_muted),
             (ID_BTN_RUN_DIAG, self.btn_run_diag),
             (ID_BTN_CLEAR_LOGS, self.btn_clear_logs),
             (ID_BTN_COPY_LOGS, self.btn_copy_logs),
@@ -298,6 +349,7 @@ struct AppState {
 
     devices: Vec<AndroidDevice>,
     cameras: Vec<CameraInfo>,
+    audio_outputs: Vec<AudioOutputDevice>,
     resolutions: Vec<(u32, u32)>,
     fps_options: Vec<u32>,
     last_diag_text: Option<String>,
@@ -448,6 +500,14 @@ fn decoder_to_index(backend: DecoderBackend) -> usize {
         DecoderBackend::MediaFoundation => 1,
         DecoderBackend::Ffmpeg => 2,
     }
+}
+
+fn nearest_option_index(options: &[(f32, &str)], target: f32, default: usize) -> usize {
+    options
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a, _)), (_, (b, _))| (a - target).abs().total_cmp(&(b - target).abs()))
+        .map_or(default, |(i, _)| i)
 }
 
 impl AppState {
@@ -626,10 +686,26 @@ impl AppState {
         c.lbl_transform_hdr = create_child(
             h,
             "STATIC",
-            "实时变换（即时生效，自动保存）",
+            "实时控制与变换（即时生效，自动保存）",
             SS_LEFT,
             0,
             ID_LBL_TRANSFORM_HDR,
+        );
+        c.btn_zoom_out = create_child(
+            h,
+            "BUTTON",
+            "变焦 -",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            0,
+            ID_BTN_ZOOM_OUT,
+        );
+        c.btn_zoom_in = create_child(
+            h,
+            "BUTTON",
+            "变焦 +",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            0,
+            ID_BTN_ZOOM_IN,
         );
         c.chk_mirror = create_child(
             h,
@@ -643,6 +719,10 @@ impl AppState {
         c.combo_rotate = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_ROTATE);
         c.lbl_scale_mode = create_child(h, "STATIC", "缩放模式：", SS_LEFT, 0, ID_LBL_SCALE_MODE);
         c.combo_scale_mode = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_SCALE_MODE);
+        c.lbl_exposure = create_child(h, "STATIC", "曝光：", SS_LEFT, 0, ID_LBL_EXPOSURE);
+        c.combo_exposure = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_EXPOSURE);
+        c.lbl_contrast = create_child(h, "STATIC", "对比度：", SS_LEFT, 0, ID_LBL_CONTRAST);
+        c.combo_contrast = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_CONTRAST);
 
         // ---- Tab 0: Preview Card ----
         c.lbl_preview_hdr = create_child(
@@ -674,6 +754,52 @@ impl AppState {
             SS_LEFT,
             0,
             ID_LBL_PREVIEW_HINT,
+        );
+
+        // ---- Tab 0: Phone Microphone (WASAPI) Card ----
+        c.lbl_audio_hdr = create_child(
+            h,
+            "STATIC",
+            "手机麦克风（WASAPI）",
+            SS_LEFT,
+            0,
+            ID_LBL_AUDIO_HDR,
+        );
+        c.lbl_audio_hint = create_child(
+            h,
+            "STATIC",
+            "选 VB-CABLE Input 可在腾讯会议作为麦克风；启用/切换输出设备需重连后生效，增益与静音即时生效",
+            SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            0,
+            ID_LBL_AUDIO_HINT,
+        );
+        c.chk_audio = create_child(
+            h,
+            "BUTTON",
+            "手机麦克风",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            0,
+            ID_CHK_AUDIO,
+        );
+        c.lbl_audio_out = create_child(h, "STATIC", "音频输出：", SS_LEFT, 0, ID_LBL_AUDIO_OUT);
+        c.combo_audio_out = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_AUDIO_OUT);
+        c.btn_refresh_audio = create_child(
+            h,
+            "BUTTON",
+            "刷新",
+            BS_PUSHBUTTON | WS_TABSTOP,
+            0,
+            ID_BTN_REFRESH_AUDIO,
+        );
+        c.lbl_audio_gain = create_child(h, "STATIC", "增益：", SS_LEFT, 0, ID_LBL_AUDIO_GAIN);
+        c.combo_audio_gain = create_child(h, "COMBOBOX", "", COMBO_STYLE, 0, ID_COMBO_AUDIO_GAIN);
+        c.chk_audio_muted = create_child(
+            h,
+            "BUTTON",
+            "静音",
+            BS_AUTOCHECKBOX | WS_TABSTOP,
+            0,
+            ID_CHK_AUDIO_MUTED,
         );
 
         // ---- Tab 1: Diagnostics & Logs ----
@@ -822,6 +948,15 @@ impl AppState {
         for label in ["等比例适应", "裁剪填充", "拉伸"] {
             combo_add(c.combo_scale_mode, label);
         }
+        for (_, label) in EXPOSURE_OPTIONS {
+            combo_add(c.combo_exposure, label);
+        }
+        for (_, label) in CONTRAST_OPTIONS {
+            combo_add(c.combo_contrast, label);
+        }
+        for (_, label) in AUDIO_GAIN_OPTIONS {
+            combo_add(c.combo_audio_gain, label);
+        }
         for label in [
             "自动（优先 Windows 原生 Media Foundation）",
             "仅 Windows 原生 Media Foundation",
@@ -844,11 +979,14 @@ impl AppState {
         for (id, hwnd) in c.all_by_id() {
             let font = match id {
                 ID_T0_TITLE => f.title,
-                ID_LBL_CAMERA_HDR | ID_LBL_TRANSFORM_HDR | ID_LBL_PREVIEW_HDR | ID_LBL_SET_HDR
-                | ID_LBL_PATHS_HDR | ID_BTN_START_STOP => f.bold,
+                ID_LBL_CAMERA_HDR | ID_LBL_TRANSFORM_HDR | ID_LBL_PREVIEW_HDR
+                | ID_LBL_AUDIO_HDR | ID_LBL_SET_HDR | ID_LBL_PATHS_HDR | ID_BTN_START_STOP => {
+                    f.bold
+                }
                 ID_T0_SUBTITLE
                 | ID_LBL_WIFI_STATUS
                 | ID_LBL_PREVIEW_HINT
+                | ID_LBL_AUDIO_HINT
                 | ID_LBL_LOG_STATUS
                 | ID_LBL_SETTINGS_STATUS => f.small,
                 ID_EDIT_LOGS => f.mono,
@@ -892,46 +1030,65 @@ impl AppState {
         place(c.btn_wifi_disconnect, 512, 176, 88, 28, d);
         place(c.lbl_wifi_status, 610, 178, 284, 26, d);
 
-        // Tab 0 — Camera & Parameters Card (12, 230, 488, 352)
-        place(c.lbl_camera_hdr, 28, 244, 240, 22, d);
-        place(c.lbl_camera, 28, 278, 64, 22, d);
-        place_combo(c.combo_camera, 96, 274, 274, 220, d);
-        place(c.btn_refresh_cam, 380, 273, 104, 28, d);
+        // Tab 0 — Camera & Parameters Card (12, 230, 488, 316)
+        place(c.lbl_camera_hdr, 28, 244, 260, 22, d);
+        place(c.lbl_camera, 28, 274, 64, 22, d);
+        place_combo(c.combo_camera, 96, 270, 274, 220, d);
+        place(c.btn_refresh_cam, 380, 269, 104, 28, d);
 
-        place(c.lbl_res, 28, 316, 64, 22, d);
-        place_combo(c.combo_res, 96, 312, 136, 220, d);
-        place(c.lbl_fps, 246, 316, 48, 22, d);
-        place_combo(c.combo_fps, 296, 312, 74, 200, d);
-        place(c.lbl_bitrate, 378, 316, 42, 22, d);
-        place_combo(c.combo_bitrate, 418, 312, 68, 200, d);
+        place(c.lbl_res, 28, 310, 64, 22, d);
+        place_combo(c.combo_res, 96, 306, 132, 220, d);
+        place(c.lbl_fps, 236, 310, 46, 22, d);
+        place_combo(c.combo_fps, 284, 306, 70, 200, d);
+        place(c.lbl_bitrate, 362, 310, 44, 22, d);
+        place_combo(c.combo_bitrate, 408, 306, 76, 200, d);
 
-        place(c.lbl_zoom, 28, 356, 64, 22, d);
-        place_combo(c.combo_zoom, 96, 352, 86, 200, d);
-        place(c.chk_torch, 198, 354, 78, 24, d);
-        place(c.chk_high_speed, 282, 354, 88, 24, d);
-        place(c.btn_apply_reconnect, 378, 351, 106, 30, d);
+        place(c.lbl_zoom, 28, 346, 64, 22, d);
+        place_combo(c.combo_zoom, 96, 342, 86, 200, d);
+        place(c.chk_high_speed, 196, 344, 96, 24, d);
+        place(c.btn_apply_reconnect, 378, 341, 106, 30, d);
 
-        place(c.lbl_transform_hdr, 28, 412, 320, 22, d);
-        place(c.chk_mirror, 28, 446, 94, 24, d);
-        place(c.lbl_rotate, 132, 448, 46, 22, d);
-        place_combo(c.combo_rotate, 180, 444, 76, 180, d);
-        place(c.lbl_scale_mode, 270, 448, 72, 22, d);
-        place_combo(c.combo_scale_mode, 344, 444, 140, 180, d);
+        place(c.lbl_transform_hdr, 28, 386, 380, 22, d);
+        place(c.btn_zoom_out, 28, 414, 72, 26, d);
+        place(c.btn_zoom_in, 108, 414, 72, 26, d);
+        place(c.chk_torch, 198, 415, 84, 24, d);
+        place(c.chk_mirror, 292, 415, 96, 24, d);
 
-        // Tab 0 — Preview Card (512, 230, 396, 352)
+        place(c.lbl_rotate, 28, 456, 48, 22, d);
+        place_combo(c.combo_rotate, 80, 452, 96, 180, d);
+        place(c.lbl_scale_mode, 196, 456, 74, 22, d);
+        place_combo(c.combo_scale_mode, 274, 452, 136, 180, d);
+
+        place(c.lbl_exposure, 28, 496, 48, 22, d);
+        place_combo(c.combo_exposure, 80, 492, 116, 200, d);
+        place(c.lbl_contrast, 212, 496, 60, 22, d);
+        place_combo(c.combo_contrast, 274, 492, 116, 200, d);
+
+        // Tab 0 — Preview Card (512, 230, 396, 316)
         place(c.lbl_preview_hdr, 528, 244, 260, 22, d);
-        place(c.chk_preview, 528, 274, 364, 24, d);
+        place(c.chk_preview, 528, 270, 364, 24, d);
         if let Some(p) = &c.preview {
-            place(p.hwnd, 528, 306, 364, 205, d); // exact 16:9!
+            place(p.hwnd, 528, 298, 364, 205, d); // exact 16:9!
         }
-        place(c.lbl_preview_hint, 528, 522, 364, 44, d);
+        place(c.lbl_preview_hint, 528, 508, 364, 32, d);
 
-        // Tab 1 — Diagnostics & Logs Card (12, 46, 896, 536)
+        // Tab 0 — Phone Microphone Card (12, 556, 896, 92)
+        place(c.lbl_audio_hdr, 28, 566, 210, 22, d);
+        place(c.lbl_audio_hint, 246, 568, 644, 20, d);
+        place(c.chk_audio, 28, 600, 110, 24, d);
+        place(c.lbl_audio_out, 144, 602, 74, 22, d);
+        place_combo(c.combo_audio_out, 220, 598, 290, 220, d);
+        place(c.btn_refresh_audio, 518, 597, 72, 28, d);
+        place(c.lbl_audio_gain, 606, 602, 46, 22, d);
+        place_combo(c.combo_audio_gain, 654, 598, 88, 180, d);
+        place(c.chk_audio_muted, 758, 600, 68, 24, d);
+
+        // Tab 1 — Diagnostics & Logs Card (12, 46, 896, 600)
         place(c.btn_run_diag, 28, 62, 124, 30, d);
         place(c.btn_clear_logs, 162, 62, 92, 30, d);
         place(c.btn_copy_logs, 264, 62, 92, 30, d);
         place(c.lbl_log_status, 370, 68, 520, 22, d);
-        place(c.edit_logs, 28, 102, 864, 464, d);
+        place(c.edit_logs, 28, 102, 864, CLIENT_H - 156, d);
 
         // Tab 2 — Settings Card (12, 46, 896, 536)
         place(c.lbl_set_hdr, 28, 64, 260, 24, d);
@@ -971,6 +1128,9 @@ impl AppState {
         // Cameras combo
         self.populate_cameras_combo(&cfg.camera_id);
 
+        // Audio outputs combo
+        self.populate_audio_outputs_combo(cfg.audio_output_device.as_deref());
+
         // Resolutions & FPS
         self.populate_res_and_fps(cfg);
 
@@ -1003,6 +1163,22 @@ impl AppState {
             c.combo_scale_mode,
             scale_mode_to_index(cfg.transform.scale_mode),
         );
+        combo_set_selected_index(
+            c.combo_exposure,
+            nearest_option_index(EXPOSURE_OPTIONS, cfg.transform.exposure_ev, 3),
+        );
+        combo_set_selected_index(
+            c.combo_contrast,
+            nearest_option_index(CONTRAST_OPTIONS, cfg.transform.contrast, 2),
+        );
+
+        // Phone microphone controls
+        set_checkbox(c.chk_audio, cfg.audio);
+        combo_set_selected_index(
+            c.combo_audio_gain,
+            nearest_option_index(AUDIO_GAIN_OPTIONS, cfg.audio_gain, 1),
+        );
+        set_checkbox(c.chk_audio_muted, cfg.audio_muted);
 
         // Preview checkbox
         set_checkbox(c.chk_preview, cfg.preview);
@@ -1085,6 +1261,37 @@ impl AppState {
         if let Some(idx) = selected {
             combo_set_selected_index(cb, idx);
         }
+    }
+
+    fn populate_audio_outputs_combo(&self, preferred: Option<&str>) {
+        let cb = self.controls.combo_audio_out;
+        combo_reset(cb);
+        combo_add(cb, "系统默认输出");
+        let mut selected = 0usize;
+        for (i, dev) in self.audio_outputs.iter().enumerate() {
+            combo_add(cb, &dev.display_label());
+            if preferred == Some(dev.id.as_str()) {
+                selected = i + 1;
+            }
+        }
+        if let Some(id) = preferred
+            && selected == 0
+        {
+            combo_add(cb, &format!("{id} (已保存，离线)"));
+            selected = self.audio_outputs.len() + 1;
+        }
+        combo_set_selected_index(cb, selected);
+    }
+
+    fn selected_audio_output_id(&self) -> Option<String> {
+        let idx = combo_selected_index(self.controls.combo_audio_out)?;
+        if idx == 0 {
+            return None;
+        }
+        self.audio_outputs
+            .get(idx - 1)
+            .map(|d| d.id.clone())
+            .or_else(|| self.engine.config().audio_output_device)
     }
 
     fn populate_res_and_fps(&mut self, cfg: &AppConfig) {
@@ -1183,19 +1390,33 @@ impl AppState {
         }
         cfg.camera_torch = is_checkbox_checked(self.controls.chk_torch);
         cfg.camera_high_speed = is_checkbox_checked(self.controls.chk_high_speed);
+        cfg.audio = is_checkbox_checked(self.controls.chk_audio);
+        cfg.audio_output_device = self.selected_audio_output_id();
+        if let Some(idx) = combo_selected_index(self.controls.combo_audio_gain)
+            && let Some(&(gain, _)) = AUDIO_GAIN_OPTIONS.get(idx)
+        {
+            cfg.audio_gain = gain;
+        }
+        cfg.audio_muted = is_checkbox_checked(self.controls.chk_audio_muted);
         cfg.transform = self.read_transform();
         cfg.preview = is_checkbox_checked(self.controls.chk_preview);
         cfg
     }
 
     fn read_transform(&self) -> TransformConfig {
+        let current = self.engine.config().transform;
         TransformConfig {
             mirror_horizontal: is_checkbox_checked(self.controls.chk_mirror),
             rotation: combo_selected_index(self.controls.combo_rotate)
                 .map_or(Rotation::Deg0, rotation_from_index),
             scale_mode: combo_selected_index(self.controls.combo_scale_mode)
                 .map_or(ScaleMode::Fit, scale_mode_from_index),
-            ..self.engine.config().transform
+            exposure_ev: combo_selected_index(self.controls.combo_exposure)
+                .and_then(|idx| EXPOSURE_OPTIONS.get(idx))
+                .map_or(current.exposure_ev, |&(ev, _)| ev),
+            contrast: combo_selected_index(self.controls.combo_contrast)
+                .and_then(|idx| CONTRAST_OPTIONS.get(idx))
+                .map_or(current.contrast, |&(c, _)| c),
         }
     }
 
@@ -1409,6 +1630,19 @@ impl AppState {
             });
     }
 
+    fn trigger_refresh_audio_outputs(&mut self) {
+        let engine = self.engine.clone();
+        let tx = self.event_tx.clone();
+        let hwnd_raw = self.hwnd as isize;
+        set_window_text(self.controls.btn_refresh_audio, "刷新中");
+        let _ = thread::Builder::new()
+            .name("cambridge-audio-list".into())
+            .spawn(move || {
+                let result = engine.list_audio_outputs().map_err(|e| e.to_string());
+                post_event(hwnd_raw, &tx, UiEvent::AudioOutputsReady(result));
+            });
+    }
+
     fn trigger_run_diagnostics(&mut self) {
         let cfg = self.engine.config();
         let tx = self.event_tx.clone();
@@ -1500,8 +1734,12 @@ impl AppState {
                 }
                 self.refresh_status();
             }
-            ID_BTN_REFRESH_DEV => self.trigger_refresh_devices(),
+            ID_BTN_REFRESH_DEV => {
+                self.trigger_refresh_devices();
+                self.trigger_refresh_audio_outputs();
+            }
             ID_BTN_REFRESH_CAM => self.trigger_refresh_cameras(),
+            ID_BTN_REFRESH_AUDIO => self.trigger_refresh_audio_outputs(),
             ID_BTN_USB_TO_WIFI => self.trigger_wireless(WirelessAction::EnableFromUsb),
             ID_BTN_WIFI_CONNECT => self.trigger_wireless(WirelessAction::Connect),
             ID_BTN_WIFI_DISCONNECT => self.trigger_wireless(WirelessAction::Disconnect),
@@ -1533,9 +1771,72 @@ impl AppState {
                 }
                 self.refresh_status();
             }
+            ID_BTN_ZOOM_OUT => {
+                if self.engine.state().is_active() {
+                    self.engine.zoom_out_live();
+                } else {
+                    self.engine
+                        .logs()
+                        .info("当前未推流，启动摄像头后可使用实时变焦");
+                }
+            }
+            ID_BTN_ZOOM_IN => {
+                if self.engine.state().is_active() {
+                    self.engine.zoom_in_live();
+                } else {
+                    self.engine
+                        .logs()
+                        .info("当前未推流，启动摄像头后可使用实时变焦");
+                }
+            }
+            ID_CHK_TORCH => {
+                let enabled = is_checkbox_checked(self.controls.chk_torch);
+                self.engine.set_torch_live(enabled);
+                self.save_config_silent(&self.engine.config());
+            }
             ID_CHK_MIRROR => self.apply_live_transform(),
-            ID_COMBO_ROTATE | ID_COMBO_SCALE_MODE if notify == CBN_SELCHANGE as u16 => {
+            ID_COMBO_ROTATE | ID_COMBO_SCALE_MODE | ID_COMBO_EXPOSURE | ID_COMBO_CONTRAST
+                if notify == CBN_SELCHANGE as u16 =>
+            {
                 self.apply_live_transform();
+            }
+            ID_CHK_AUDIO => {
+                let enabled = is_checkbox_checked(self.controls.chk_audio);
+                let mut cfg = self.engine.config();
+                cfg.audio = enabled;
+                if self.engine.set_config(cfg.clone()).is_ok() {
+                    self.save_config_silent(&cfg);
+                    if self.engine.state().is_active() {
+                        self.engine
+                            .logs()
+                            .info("已切换手机麦克风开关，点击「重新连接」或「应用并重连」后生效");
+                    }
+                }
+            }
+            ID_COMBO_AUDIO_OUT if notify == CBN_SELCHANGE as u16 => {
+                let mut cfg = self.engine.config();
+                cfg.audio_output_device = self.selected_audio_output_id();
+                if self.engine.set_config(cfg.clone()).is_ok() {
+                    self.save_config_silent(&cfg);
+                    if self.engine.state().is_active() {
+                        self.engine
+                            .logs()
+                            .info("已更新音频输出设备，点击「重新连接」或「应用并重连」后生效");
+                    }
+                }
+            }
+            ID_COMBO_AUDIO_GAIN if notify == CBN_SELCHANGE as u16 => {
+                if let Some(idx) = combo_selected_index(self.controls.combo_audio_gain)
+                    && let Some(&(gain, _)) = AUDIO_GAIN_OPTIONS.get(idx)
+                {
+                    self.engine.set_audio_gain_live(gain);
+                    self.save_config_silent(&self.engine.config());
+                }
+            }
+            ID_CHK_AUDIO_MUTED => {
+                let muted = is_checkbox_checked(self.controls.chk_audio_muted);
+                self.engine.set_audio_muted_live(muted);
+                self.save_config_silent(&self.engine.config());
             }
             ID_CHK_PREVIEW => {
                 let enabled = is_checkbox_checked(self.controls.chk_preview);
@@ -1687,6 +1988,25 @@ impl AppState {
                         }
                     }
                 }
+                UiEvent::AudioOutputsReady(res) => {
+                    set_window_text(self.controls.btn_refresh_audio, "刷新");
+                    match res {
+                        Ok(list) => {
+                            let count = list.len();
+                            self.audio_outputs = list;
+                            let saved = self.engine.config().audio_output_device;
+                            self.populate_audio_outputs_combo(saved.as_deref());
+                            self.engine
+                                .logs()
+                                .info(format!("已发现 {count} 个音频输出设备"));
+                        }
+                        Err(e) => {
+                            self.engine
+                                .logs()
+                                .warn(format!("刷新音频输出设备失败：{e}"));
+                        }
+                    }
+                }
                 UiEvent::DiagnosticsReady(report) => {
                     let has_err = report.has_errors();
                     self.last_diag_text = Some(format_diagnostics_report(&report));
@@ -1824,13 +2144,12 @@ unsafe extern "system" fn main_wndproc(
             };
             let text_color = match id {
                 ID_T0_TITLE => state.status_color,
-                ID_LBL_CAMERA_HDR | ID_LBL_TRANSFORM_HDR | ID_LBL_PREVIEW_HDR | ID_LBL_SET_HDR
-                | ID_LBL_PATHS_HDR => COLOR_ACCENT,
+                ID_LBL_CAMERA_HDR | ID_LBL_TRANSFORM_HDR | ID_LBL_PREVIEW_HDR
+                | ID_LBL_AUDIO_HDR | ID_LBL_SET_HDR | ID_LBL_PATHS_HDR => COLOR_ACCENT,
                 ID_LBL_WIFI_STATUS => state.wifi_status_color,
                 ID_LBL_SETTINGS_STATUS => state.settings_status_color,
-                ID_T0_SUBTITLE | ID_LBL_PREVIEW_HINT | ID_LBL_LOG_STATUS | ID_STATUS_BAR => {
-                    COLOR_TEXT_MUTED
-                }
+                ID_T0_SUBTITLE | ID_LBL_PREVIEW_HINT | ID_LBL_AUDIO_HINT | ID_LBL_LOG_STATUS
+                | ID_STATUS_BAR => COLOR_TEXT_MUTED,
                 _ => COLOR_TEXT_PRIMARY,
             };
             unsafe {
@@ -2044,6 +2363,7 @@ pub fn run_app(engine: Arc<BridgeEngine>, start: bool, show_ui: bool) -> Result<
         is_quitting: false,
         devices: Vec::new(),
         cameras: Vec::new(),
+        audio_outputs: Vec::new(),
         resolutions: DEFAULT_RESOLUTIONS.to_vec(),
         fps_options: DEFAULT_FPS.to_vec(),
         last_diag_text: None,
@@ -2210,6 +2530,7 @@ pub fn run_app(engine: Arc<BridgeEngine>, start: bool, show_ui: bool) -> Result<
     if show_ui {
         app_state.show_window(false);
         app_state.trigger_refresh_devices();
+        app_state.trigger_refresh_audio_outputs();
     } else {
         app_state.hide_to_tray();
     }
