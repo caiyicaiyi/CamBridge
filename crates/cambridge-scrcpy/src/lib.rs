@@ -8,7 +8,7 @@ pub mod protocol;
 pub mod server;
 pub mod tools;
 
-pub use adb::{AdbClient, AdbTunnel};
+pub use adb::{AdbClient, AdbTunnel, parse_wifi_ipv4, validate_wireless_target};
 pub use capture::{CaptureOptions, ScrcpyCaptureSession};
 pub use decoder::FfmpegPipeDecoder;
 pub use mf_decoder::MediaFoundationDecoder;

@@ -1,4 +1,4 @@
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,7 +12,9 @@ mod runner;
 pub(crate) use runner::{ChildPipe, check_cancel, run_cancellable, run_piped};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const TCPIP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_WIRELESS_PORT: u16 = 5555;
 pub(crate) const SERVER_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn remote_path() -> String {
@@ -208,6 +210,221 @@ impl AdbClient {
             mode,
         })
     }
+
+    /// Query the device's non-loopback Wi-Fi IPv4 address via `ip route`,
+    /// falling back to `ip -f inet addr show wlan0`.
+    pub fn get_wifi_ip(&self, serial: &str) -> Result<String> {
+        let route_err = match run_cancellable(
+            self.device(serial).args(["shell", "ip", "route"]),
+            COMMAND_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => {
+                if let Some(ip) = parse_wifi_ipv4(&out) {
+                    return Ok(ip);
+                }
+                None
+            }
+            Err(e) => Some(e),
+        };
+
+        let addr_err = match run_cancellable(
+            self.device(serial)
+                .args(["shell", "ip", "-f", "inet", "addr", "show", "wlan0"]),
+            COMMAND_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => {
+                if let Some(ip) = parse_wifi_ipv4(&out) {
+                    return Ok(ip);
+                }
+                None
+            }
+            Err(e) => Some(e),
+        };
+
+        let detail = match (route_err, addr_err) {
+            (Some(e1), Some(e2)) => format!("ip route: {e1}; wlan0: {e2}"),
+            (Some(e), None) => format!("ip route: {e}; no IPv4 found on wlan0"),
+            (None, Some(e)) => format!("no IPv4 in ip route; wlan0: {e}"),
+            (None, None) => "no non-loopback IPv4 found (ensure phone is on Wi-Fi)".into(),
+        };
+        Err(CamBridgeError::Adb(format!(
+            "failed to read Wi-Fi IP for {serial}: {detail}"
+        )))
+    }
+
+    /// Restart `adbd` on the device to listen on TCP `port` (e.g. 5555).
+    pub fn enable_tcpip(&self, serial: &str, port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(CamBridgeError::InvalidConfig(
+                "TCP/IP port must be between 1 and 65535".into(),
+            ));
+        }
+        run_cancellable(
+            self.device(serial).args(["tcpip", &port.to_string()]),
+            TCPIP_TIMEOUT,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Connect ADB to a wireless target (`<ip>` or `<host_or_ip>:<port>`).
+    /// Returns the normalized `<host>:<port>` address on success.
+    pub fn connect_wireless(&self, target: &str) -> Result<String> {
+        let addr = validate_wireless_target(target)?;
+        let (stdout, stderr) = run_piped(
+            hidden_command(&self.adb_path).args(["connect", &addr]),
+            TCPIP_TIMEOUT,
+            None,
+        )?;
+        let combined = format!("{}\n{}", stdout.trim(), stderr.trim())
+            .trim()
+            .to_owned();
+        let lower = combined.to_ascii_lowercase();
+        if ["failed", "cannot connect", "unable to connect", "refused"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return Err(CamBridgeError::Adb(format!(
+                "adb connect {addr}: {combined}"
+            )));
+        }
+        if lower.contains("already connected") || lower.contains("connected") {
+            return Ok(addr);
+        }
+        Err(CamBridgeError::Adb(format!(
+            "adb connect {addr}: unexpected response: {combined}"
+        )))
+    }
+
+    /// Disconnect a wireless ADB target (`<ip>` or `<host_or_ip>:<port>`).
+    pub fn disconnect_wireless(&self, target: &str) -> Result<()> {
+        let addr = validate_wireless_target(target)?;
+        run_cancellable(
+            hidden_command(&self.adb_path).args(["disconnect", &addr]),
+            COMMAND_TIMEOUT,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Read the USB-connected device's Wi-Fi IP, switch `adbd` to TCP/IP mode
+    /// on `port`, wait for restart, and connect wirelessly (retrying once if
+    /// connection is refused while `adbd` is still coming up).
+    pub fn enable_wireless_from_usb(&self, serial: &str, port: u16) -> Result<String> {
+        let ip = self.get_wifi_ip(serial)?;
+        self.enable_tcpip(serial, port)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let target = format!("{ip}:{port}");
+        match self.connect_wireless(&target) {
+            Ok(addr) => Ok(addr),
+            Err(e) if e.to_string().to_ascii_lowercase().contains("refused") => {
+                std::thread::sleep(Duration::from_millis(600));
+                self.connect_wireless(&target)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn parse_valid_ipv4(token: &str) -> Option<String> {
+    let ip = token.parse::<Ipv4Addr>().ok()?;
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+}
+
+fn find_ipv4_in_line(line: &str) -> Option<String> {
+    let mut tokens = line.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "src"
+            && let Some(val) = tokens.next()
+            && let Some(ip) = parse_valid_ipv4(val)
+        {
+            return Some(ip);
+        }
+        if tok == "inet"
+            && let Some(val) = tokens.next()
+        {
+            let addr = val.split_once('/').map_or(val, |(ip, _)| ip);
+            if let Some(ip) = parse_valid_ipv4(addr) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a non-loopback IPv4 address from Android `ip route` or
+/// `ip -f inet addr show wlan0` output, preferring `wlan*` lines.
+pub fn parse_wifi_ipv4(text: &str) -> Option<String> {
+    text.lines()
+        .filter(|line| line.contains("wlan"))
+        .find_map(find_ipv4_in_line)
+        .or_else(|| text.lines().find_map(find_ipv4_in_line))
+}
+
+/// Validate and normalize a wireless ADB target (`<ip>` or `<host_or_ip>:<port>`).
+/// Defaults to port `5555` when omitted and rejects whitespace or shell metacharacters.
+pub fn validate_wireless_target(target: &str) -> Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CamBridgeError::InvalidConfig(
+            "wireless ADB address must not be empty".into(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(CamBridgeError::InvalidConfig(format!(
+            "wireless ADB address must not contain whitespace: '{trimmed}'"
+        )));
+    }
+    let (host, port) = match trimmed.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return Err(CamBridgeError::InvalidConfig(format!(
+                    "invalid wireless ADB address '{trimmed}': multiple colons"
+                )));
+            }
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(CamBridgeError::InvalidConfig(format!(
+                    "invalid wireless ADB port in '{trimmed}'"
+                )));
+            }
+            let port: u16 = p.parse().map_err(|_| {
+                CamBridgeError::InvalidConfig(format!(
+                    "wireless ADB port out of range in '{trimmed}'"
+                ))
+            })?;
+            if port == 0 {
+                return Err(CamBridgeError::InvalidConfig(format!(
+                    "wireless ADB port must be between 1 and 65535 in '{trimmed}'"
+                )));
+            }
+            (h, port)
+        }
+        None => (trimmed, DEFAULT_WIRELESS_PORT),
+    };
+    let valid_host = !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    if !valid_host {
+        return Err(CamBridgeError::InvalidConfig(format!(
+            "invalid wireless ADB host in '{trimmed}'"
+        )));
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.parse::<Ipv4Addr>().is_err() {
+        return Err(CamBridgeError::InvalidConfig(format!(
+            "invalid IPv4 address in '{trimmed}'"
+        )));
+    }
+    Ok(format!("{host}:{port}"))
 }
 
 pub fn parse_devices(text: &str) -> Vec<AndroidDevice> {
@@ -304,5 +521,89 @@ mod tests {
             ));
         }
         assert!(select(vec![], None).is_err());
+    }
+
+    #[test]
+    fn parse_wifi_ipv4_from_ip_route_and_addr_show() {
+        let ip_route = "\
+default via 192.168.1.1 dev wlan0 proto dhcp src 192.168.1.50 metric 600\r\n\
+127.0.0.0/8 dev lo proto kernel scope link src 127.0.0.1\r\n\
+192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.50\r\n";
+        assert_eq!(parse_wifi_ipv4(ip_route).as_deref(), Some("192.168.1.50"));
+
+        let route_prefers_wlan = "\
+10.0.0.0/8 dev tun0 proto kernel scope link src 10.8.0.2\n\
+127.0.0.0/8 dev lo src 127.0.0.1\n\
+192.168.50.0/24 dev wlan0 proto kernel scope link src 192.168.50.17\n";
+        assert_eq!(
+            parse_wifi_ipv4(route_prefers_wlan).as_deref(),
+            Some("192.168.50.17")
+        );
+
+        let addr_show = "\
+18: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP qlen 3000\r\n\
+    inet 127.0.0.1/8 scope host lo\r\n\
+    inet 192.168.2.104/24 brd 192.168.2.255 scope global wlan0\r\n\
+       valid_lft forever preferred_lft forever\r\n";
+        assert_eq!(parse_wifi_ipv4(addr_show).as_deref(), Some("192.168.2.104"));
+
+        let only_loopback = "\
+127.0.0.0/8 dev lo scope link src 127.0.0.1\n\
+    inet 127.0.0.1/8 scope host lo\n\
+    inet 0.0.0.0/0 scope global\n";
+        assert_eq!(parse_wifi_ipv4(only_loopback), None);
+        assert_eq!(parse_wifi_ipv4(""), None);
+    }
+
+    #[test]
+    fn validate_wireless_target_normalizes_and_rejects_bad_inputs() {
+        assert_eq!(
+            validate_wireless_target("192.168.1.50").unwrap(),
+            "192.168.1.50:5555"
+        );
+        assert_eq!(
+            validate_wireless_target("  192.168.1.50  ").unwrap(),
+            "192.168.1.50:5555"
+        );
+        assert_eq!(
+            validate_wireless_target("192.168.1.50:5556").unwrap(),
+            "192.168.1.50:5556"
+        );
+        assert_eq!(
+            validate_wireless_target("pixel.local:37123").unwrap(),
+            "pixel.local:37123"
+        );
+        assert_eq!(
+            validate_wireless_target("phone-01.lan").unwrap(),
+            "phone-01.lan:5555"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "192.168.1.50:",
+            "192.168.1.50:0",
+            "192.168.1.50:65536",
+            "192.168.1.50:abc",
+            "192.168.1.50:+5555",
+            "192.168.1.50:5555:6666",
+            "999.168.1.50",
+            "192.168.1",
+            "192.168.1.50;rm -rf /",
+            "192.168.1.50:5555 && calc",
+            "192.168.1.50|id",
+            "$(whoami):5555",
+            "`id`:5555",
+            "192.168.1.50 5555",
+            "phone\nname:5555",
+            "-badhost:5555",
+            ".badhost:5555",
+            "bad..host:5555",
+        ] {
+            assert!(
+                validate_wireless_target(invalid).is_err(),
+                "expected rejection for {invalid:?}"
+            );
+        }
     }
 }

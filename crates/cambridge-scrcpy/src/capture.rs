@@ -30,6 +30,9 @@ pub struct CaptureOptions {
     pub codec: String,
     pub decoder_backend: DecoderBackend,
     pub hardware_decode: bool,
+    pub camera_zoom: f32,
+    pub camera_torch: bool,
+    pub camera_high_speed: bool,
     pub tool_paths: ToolPaths,
 }
 
@@ -50,6 +53,9 @@ impl CaptureOptions {
             codec: cfg.codec.clone(),
             decoder_backend: cfg.decoder_backend,
             hardware_decode: cfg.hardware_decode,
+            camera_zoom: cfg.camera_zoom,
+            camera_torch: cfg.camera_torch,
+            camera_high_speed: cfg.camera_high_speed,
             tool_paths: discover_tools_cancellable(cfg, cancel)?,
         })
     }
@@ -329,6 +335,14 @@ impl ScrcpyCaptureSession {
         self.decoder_backend
     }
 
+    pub fn active_decoder_name(&self) -> &'static str {
+        match self.decoder_backend {
+            "media_foundation" => "MediaFoundation",
+            "ffmpeg" => "FFmpeg",
+            other => other,
+        }
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.error.get().cloned()
     }
@@ -354,6 +368,10 @@ impl CaptureSession for ScrcpyCaptureSession {
 
     fn recycle_frame(&self, frame: Nv12Frame) {
         ScrcpyCaptureSession::recycle_frame(self, frame);
+    }
+
+    fn decoder_name(&self) -> &'static str {
+        self.active_decoder_name()
     }
 
     fn stop(&mut self) {

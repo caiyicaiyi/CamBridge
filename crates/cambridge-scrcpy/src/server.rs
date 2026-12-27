@@ -195,6 +195,36 @@ pub struct ScrcpyServerProcess {
     pub(crate) diagnostics: Diagnostics,
 }
 
+fn server_args(opts: &CaptureOptions, scid: u32, forward: bool) -> Vec<String> {
+    let mut args = vec![
+        format!("scid={scid:08x}"),
+        "log_level=info".to_owned(),
+        "video=true".to_owned(),
+        "audio=false".to_owned(),
+        "control=false".to_owned(),
+        "video_source=camera".to_owned(),
+        format!("camera_id={}", shell_value(&opts.camera_id)),
+        format!("camera_size={}x{}", opts.width, opts.height),
+        format!("camera_fps={}", opts.fps),
+        format!("video_bit_rate={}", opts.bitrate),
+        "video_codec=h264".to_owned(),
+        "cleanup=true".to_owned(),
+    ];
+    if (opts.camera_zoom - 1.0).abs() > 0.005 {
+        args.push(format!("camera_zoom={:.2}", opts.camera_zoom));
+    }
+    if opts.camera_torch {
+        args.push("camera_torch=true".to_owned());
+    }
+    if opts.camera_high_speed {
+        args.push("camera_high_speed=true".to_owned());
+    }
+    if forward {
+        args.push("tunnel_forward=true".to_owned());
+    }
+    args
+}
+
 impl ScrcpyServerProcess {
     pub fn spawn(
         adb: &AdbClient,
@@ -205,22 +235,7 @@ impl ScrcpyServerProcess {
         remote: &RemoteServer<'_>,
     ) -> Result<Self> {
         let mut cmd = server_command(adb, &opts.tool_paths, serial, remote.path());
-        cmd.arg(format!("scid={scid:08x}"))
-            .args([
-                "log_level=info",
-                "video=true",
-                "audio=false",
-                "control=false",
-                "video_source=camera",
-            ])
-            .arg(format!("camera_id={}", shell_value(&opts.camera_id)))
-            .arg(format!("camera_size={}x{}", opts.width, opts.height))
-            .arg(format!("camera_fps={}", opts.fps))
-            .arg(format!("video_bit_rate={}", opts.bitrate))
-            .args(["video_codec=h264", "cleanup=true"]);
-        if forward {
-            cmd.arg("tunnel_forward=true");
-        }
+        cmd.args(server_args(opts, scid, forward));
         let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -376,5 +391,49 @@ exit /b 1
     fn quote_shell_arguments() {
         assert_eq!(shell_value("camera-2"), "camera-2");
         assert_eq!(shell_value("a'; echo b"), "'a'\\''; echo b'");
+    }
+
+    #[test]
+    fn server_args_include_camera_hardware_controls() {
+        let base_opts = |zoom: f32, torch: bool, high_speed: bool| CaptureOptions {
+            serial: None,
+            camera_id: "0".into(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate: 16_000_000,
+            codec: "h264".into(),
+            decoder_backend: cambridge_core::DecoderBackend::Auto,
+            hardware_decode: false,
+            camera_zoom: zoom,
+            camera_torch: torch,
+            camera_high_speed: high_speed,
+            tool_paths: ToolPaths {
+                adb: "adb".into(),
+                scrcpy_server: "scrcpy-server".into(),
+                scrcpy_version: "5.2".into(),
+                ffmpeg: "ffmpeg".into(),
+            },
+        };
+
+        let defaults = server_args(&base_opts(1.0, false, false), 0x1234, false);
+        assert!(!defaults.iter().any(|a| a.starts_with("camera_zoom=")));
+        assert!(!defaults.contains(&"camera_torch=true".to_owned()));
+        assert!(!defaults.contains(&"camera_high_speed=true".to_owned()));
+        assert!(!defaults.contains(&"tunnel_forward=true".to_owned()));
+
+        let near_default = server_args(&base_opts(1.004, false, false), 0x1234, false);
+        assert!(!near_default.iter().any(|a| a.starts_with("camera_zoom=")));
+
+        let wide = server_args(&base_opts(0.65, true, false), 0x1234, true);
+        assert!(wide.contains(&"camera_zoom=0.65".to_owned()));
+        assert!(wide.contains(&"camera_torch=true".to_owned()));
+        assert!(!wide.contains(&"camera_high_speed=true".to_owned()));
+        assert!(wide.contains(&"tunnel_forward=true".to_owned()));
+
+        let telephoto_hs = server_args(&base_opts(2.5, false, true), 0x1234, false);
+        assert!(telephoto_hs.contains(&"camera_zoom=2.50".to_owned()));
+        assert!(!telephoto_hs.contains(&"camera_torch=true".to_owned()));
+        assert!(telephoto_hs.contains(&"camera_high_speed=true".to_owned()));
     }
 }

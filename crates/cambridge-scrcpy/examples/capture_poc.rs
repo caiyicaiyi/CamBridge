@@ -40,6 +40,12 @@ struct Args {
     seconds: u64,
     #[arg(long, value_enum, default_value_t = DecoderArg::Auto)]
     decoder: DecoderArg,
+    #[arg(long, default_value_t = 1.0)]
+    zoom: f32,
+    #[arg(long)]
+    torch: bool,
+    #[arg(long)]
+    high_speed: bool,
     #[arg(long)]
     list_devices: bool,
     #[arg(long)]
@@ -62,6 +68,9 @@ fn main() -> Result<()> {
         fps: args.fps,
         bitrate: args.bitrate,
         decoder_backend: args.decoder.into(),
+        camera_zoom: args.zoom,
+        camera_torch: args.torch,
+        camera_high_speed: args.high_speed,
         ..AppConfig::default()
     };
     if args.list_devices {
@@ -96,7 +105,7 @@ fn main() -> Result<()> {
     println!(
         "Connected to {} (decoder={})",
         session.device_name(),
-        session.decoder_backend()
+        session.active_decoder_name()
     );
     let stats = session.stats();
     let start = Instant::now();
